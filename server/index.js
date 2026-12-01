@@ -10,6 +10,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { User, Question, Material, Exam } from './models.js';
+import { legacySampleFingerprints } from './legacySampleFingerprints.js';
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
@@ -24,6 +25,7 @@ async function connectMongo() {
   if (!mongoUri) throw new Error('MongoDB is not configured. Add MONGODB_URI to the deployment environment.');
   if (mongoose.connection.readyState === 1) return;
   mongoConnection ||= mongoose.connect(mongoUri).then(async () => {
+    await Question.deleteMany({ fingerprint: { $in: legacySampleFingerprints } });
     if (admins.size) await User.updateMany({ email: { $in: [...admins] } }, { $set: { role: 'admin' } });
   }).catch(error => { mongoConnection = undefined; throw error; });
   await mongoConnection;
