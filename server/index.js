@@ -9,14 +9,13 @@ import { z } from 'zod';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { seedQuestions } from '../shared/questions.js';
 import { User, Question, Material, Exam } from './models.js';
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
 const mongoUri = process.env.MONGODB_URI;
 const origin = process.env.APP_ORIGIN || 'http://localhost:5173';
-if (process.env.NODE_ENV === 'production' && mongoUri && !process.env.SESSION_SECRET) throw new Error('Set SESSION_SECRET before starting Study Grove in production.');
+if (process.env.NODE_ENV === 'production' && mongoUri && !process.env.SESSION_SECRET) throw new Error('Set SESSION_SECRET before starting Mocks Arena in production.');
 const admins = new Set((process.env.ADMIN_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
@@ -26,10 +25,6 @@ async function connectMongo() {
   if (mongoose.connection.readyState === 1) return;
   mongoConnection ||= mongoose.connect(mongoUri).then(async () => {
     if (admins.size) await User.updateMany({ email: { $in: [...admins] } }, { $set: { role: 'admin' } });
-    if (await Question.estimatedDocumentCount() === 0) {
-      const rows = seedQuestions.map(q => ({ ...q, difficulty:'Hard', fingerprint:createHash('sha256').update(q.prompt.trim().toLowerCase()).digest('hex') }));
-      await Question.insertMany(rows, { ordered:false });
-    }
   }).catch(error => { mongoConnection = undefined; throw error; });
   await mongoConnection;
 }
@@ -39,7 +34,7 @@ app.use(async (_req, res, next) => {
   catch (error) { console.error('MongoDB connection failed:', error.message); res.status(503).json({ error:'Database is unavailable. Check MONGODB_URI and database network access.' }); }
 });
 app.use(session({
-  name: 'grove.sid',
+  name: 'mocksarena.sid',
   secret: process.env.SESSION_SECRET || 'local-development-secret-change-before-deploying',
   resave: false,
   saveUninitialized: false,
@@ -95,7 +90,7 @@ app.post('/api/auth/login', ready, async (req, res, next) => {
     req.login(user, error => error ? next(error) : res.json({ user: safeUser(user) }));
   } catch (error) { error.name === 'ZodError' ? res.status(400).json({ error: error.issues[0].message }) : next(error); }
 });
-app.post('/api/auth/logout', (req, res, next) => req.logout(error => error ? next(error) : req.session.destroy(() => res.clearCookie('grove.sid').json({ ok: true }))));
+app.post('/api/auth/logout', (req, res, next) => req.logout(error => error ? next(error) : req.session.destroy(() => res.clearCookie('mocksarena.sid').json({ ok: true }))));
 const providers = {
   google: { authorize:'https://accounts.google.com/o/oauth2/v2/auth', token:'https://oauth2.googleapis.com/token', user:'https://openidconnect.googleapis.com/v1/userinfo', scope:'openid profile email' },
   discord: { authorize:'https://discord.com/oauth2/authorize', token:'https://discord.com/api/oauth2/token', user:'https://discord.com/api/users/@me', scope:'identify email' },
@@ -131,10 +126,10 @@ for (const provider of Object.keys(providers)) {
       if (!expected || req.query.state !== expected || typeof req.query.code !== 'string') return res.status(400).send('OAuth state validation failed. Please try signing in again.');
       const config = oauthCredentials(provider), form = new URLSearchParams({ grant_type:'authorization_code', code:req.query.code, redirect_uri:config.callback });
       if (provider !== 'reddit') { form.set('client_id',config.id); form.set('client_secret',config.secret); }
-      const tokenResponse = await fetch(providers[provider].token, { method:'POST', headers:{ 'Content-Type':'application/x-www-form-urlencoded', ...(provider === 'reddit' ? { Authorization:'Basic '+Buffer.from(config.id+':'+config.secret).toString('base64'), 'User-Agent':'StudyGrove/1.0' } : {}) }, body:form });
+      const tokenResponse = await fetch(providers[provider].token, { method:'POST', headers:{ 'Content-Type':'application/x-www-form-urlencoded', ...(provider === 'reddit' ? { Authorization:'Basic '+Buffer.from(config.id+':'+config.secret).toString('base64'), 'User-Agent':'MocksArena/1.0' } : {}) }, body:form });
       const token = await tokenResponse.json();
       if (!tokenResponse.ok || !token.access_token) throw new Error('The '+provider+' token exchange failed. Check its callback URL and client credentials.');
-      const profileResponse = await fetch(providers[provider].user, { headers:{ Authorization:'Bearer '+token.access_token, ...(provider === 'reddit' ? { 'User-Agent':'StudyGrove/1.0' } : {}) } });
+      const profileResponse = await fetch(providers[provider].user, { headers:{ Authorization:'Bearer '+token.access_token, ...(provider === 'reddit' ? { 'User-Agent':'MocksArena/1.0' } : {}) } });
       const raw = await profileResponse.json();
       if (!profileResponse.ok) throw new Error('Could not read your '+provider+' account profile.');
       const profile = provider === 'google'
@@ -153,8 +148,19 @@ app.get('/api/questions', ready, async (req, res) => {
   if (req.query.subject) query.subject = req.query.subject;
   if (req.query.unit) query.unit = req.query.unit;
   if (req.query.chapter) query.chapter = req.query.chapter;
-  const questions = await Question.find(query).select('subject unit chapter prompt options difficulty year').sort({ subject: 1, unit: 1, chapter: 1 }).limit(Math.min(Number(req.query.limit) || 200, 500)).lean();
+  const questions = await Question.find(query).select('subject unit chapter prompt options difficulty year source sourceUrl isPyq').sort({ subject: 1, unit: 1, chapter: 1 }).limit(Math.min(Number(req.query.limit) || 200, 500)).lean();
   res.json({ questions });
+});
+app.get('/api/community', ready, async (_req, res) => {
+  const [exams, materials] = await Promise.all([
+    Exam.find({ submittedAt: { $ne: null } }).sort({ submittedAt: -1 }).limit(20).populate('userId', 'name').select('title result submittedAt userId').lean(),
+    Material.find().sort({ createdAt: -1 }).limit(20).populate('createdBy', 'name').select('title subject createdAt createdBy').lean(),
+  ]);
+  const activity = [
+    ...exams.map(x => ({ kind: 'mock', name: x.userId?.name || 'A learner', message: `finished ${x.title || 'a mock'} · ${x.result?.accuracy ?? 0}% accuracy`, date: x.submittedAt })),
+    ...materials.map(x => ({ kind: 'material', name: x.createdBy?.name || 'A learner', message: `shared ${x.title}${x.subject ? ` for ${x.subject}` : ''}`, date: x.createdAt })),
+  ].sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 12);
+  res.json({ activity });
 });
 app.get('/api/materials', ready, async (req, res) => {
   const filter = {};
@@ -178,7 +184,7 @@ app.post('/api/exams/build', ready, async (req, res) => {
   if (available < count) return res.status(409).json({ error: 'This selection has ' + available + ' unique questions. Add more questions in the admin bank or choose a smaller paper.', availableCount: available });
   const questions = await Question.aggregate([{ $match: query }, { $sample: { size: count } }]);
   const exam = await Exam.create({ userId: req.user?._id, title: subjects.length === 1 ? subjects[0] + ' CUET mock' : subjects.join(' + ') + ' combination mock', questionKeys: questions.map(q => String(q._id)), answers: {} });
-  res.status(201).json({ examId: exam.id, title: exam.title, durationMinutes, questions: questions.map(q => ({ id: String(q._id), subject: q.subject, unit: q.unit, chapter: q.chapter, prompt: q.prompt, options: q.options, difficulty: q.difficulty, year: q.year })) });
+  res.status(201).json({ examId: exam.id, title: exam.title, durationMinutes, questions: questions.map(q => ({ id: String(q._id), subject: q.subject, unit: q.unit, chapter: q.chapter, prompt: q.prompt, options: q.options, difficulty: q.difficulty, year: q.year, source: q.source, sourceUrl: q.sourceUrl, isPyq: q.isPyq })) });
 });
 app.post('/api/exams/:id/submit', ready, async (req, res) => {
   const exam = await Exam.findById(req.params.id);
@@ -190,7 +196,7 @@ app.post('/api/exams/:id/submit', ready, async (req, res) => {
   const review = exam.questionKeys.map((id, index) => {
     const q = byId.get(id), chosen = Number.isInteger(answers[index]) ? answers[index] : null;
     const status = chosen === null ? 'skipped' : chosen === q.answer ? 'correct' : 'wrong';
-    return { index, questionId: id, prompt: q.prompt, options: q.options, chosen, answer: q.answer, explanation: q.explanation, subject: q.subject, unit: q.unit, chapter: q.chapter, status, points: status === 'correct' ? 5 : status === 'wrong' ? -1 : 0 };
+    return { index, questionId: id, prompt: q.prompt, options: q.options, chosen, answer: q.answer, explanation: q.explanation, subject: q.subject, unit: q.unit, chapter: q.chapter, source: q.source, sourceUrl: q.sourceUrl, year: q.year, isPyq: q.isPyq, status, points: status === 'correct' ? 5 : status === 'wrong' ? -1 : 0 };
   });
   const correct = review.filter(x => x.status === 'correct').length, wrong = review.filter(x => x.status === 'wrong').length, skipped = review.length - correct - wrong, attempted = correct + wrong;
   const subjects = {};
@@ -202,7 +208,7 @@ app.post('/api/exams/:id/submit', ready, async (req, res) => {
 
 app.get('/api/admin/questions', ready, isAdmin, async (_req, res) => res.json({ questions: await Question.find().sort({ updatedAt: -1 }).limit(500).lean() }));
 app.post('/api/admin/questions', ready, isAdmin, async (req, res) => {
-  const schema = z.object({ subject:z.string().min(2),unit:z.string().min(2),chapter:z.string().min(2),prompt:z.string().min(10),options:z.array(z.string().min(1)).length(4),answer:z.number().int().min(0).max(3),explanation:z.string().min(5),difficulty:z.enum(['Medium','Hard','Expert']).default('Hard'),year:z.string().optional() });
+  const schema = z.object({ subject:z.string().min(2),unit:z.string().min(2),chapter:z.string().min(2),prompt:z.string().min(10),options:z.array(z.string().min(1)).length(4),answer:z.number().int().min(0).max(3),explanation:z.string().min(5),difficulty:z.enum(['Medium','Hard','Expert']).default('Hard'),year:z.string().optional(),source:z.string().max(160).default('Mocks Arena original practice question'),sourceUrl:z.string().url().optional(),isPyq:z.boolean().default(false) });
   const p = schema.safeParse(req.body); if (!p.success) return res.status(400).json({ error:p.error.issues[0].message });
   const fingerprint = createHash('sha256').update(p.data.prompt.trim().toLowerCase()).digest('hex');
   try { res.status(201).json({ question: await Question.create({ ...p.data, fingerprint, createdBy:req.user._id }) }); }
@@ -223,7 +229,7 @@ if (!process.env.VERCEL) {
 app.use((err, _req, res, _next) => { console.error(err); res.status(500).json({ error: process.env.NODE_ENV === 'production' ? 'Server error.' : err.message }); });
 
 if (!process.env.VERCEL) app.listen(port, async () => {
-  console.log('Study Grove API listening on :' + port);
+  console.log('Mocks Arena API listening on :' + port);
   if (!mongoUri) return console.warn('MongoDB is not configured. Copy .env.example to .env to enable accounts and the shared question bank.');
 });
 

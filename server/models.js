@@ -19,6 +19,9 @@ const QuestionSchema = new mongoose.Schema({
   explanation: { type: String, required: true },
   difficulty: { type: String, enum: ['Medium', 'Hard', 'Expert'], default: 'Hard' },
   year: String,
+  source: { type: String, default: 'Mocks Arena original practice question' },
+  sourceUrl: String,
+  isPyq: { type: Boolean, default: false },
   fingerprint: { type: String, unique: true, sparse: true },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
 }, { timestamps: true });
