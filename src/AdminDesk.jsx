@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import MusicAdmin from './MusicAdmin.jsx';
 
 const subjects = ['Economics', 'Accountancy', 'Business Studies', 'English', 'General Test'];
 const units = ['Micro Economics', 'Macro Economics', 'Indian Economic Development'];
@@ -14,14 +15,48 @@ async function api(path, options = {}) {
 
 function formatBytes(size = 0) { return size < 1024 * 1024 ? `${Math.max(1, Math.round(size / 1024))} KB` : `${(size / (1024 * 1024)).toFixed(1)} MB`; }
 
-export default function AdminDesk({ user, onQuestionAdded, onQuestionRemoved, onMaterialAdded, onMaterialRemoved }) {
+function parseCsv(text) {
+  const rows = []; let row = [], value = '', quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (quoted && char === '"' && text[i + 1] === '"') { value += '"'; i++; }
+    else if (char === '"') quoted = !quoted;
+    else if (char === ',' && !quoted) { row.push(value); value = ''; }
+    else if ((char === '\n' || char === '\r') && !quoted) { if (char === '\r' && text[i + 1] === '\n') i++; row.push(value); if (row.some(cell => cell.trim())) rows.push(row); row = []; value = ''; }
+    else value += char;
+  }
+  row.push(value); if (row.some(cell => cell.trim())) rows.push(row);
+  if (rows.length < 2) throw new Error('The CSV needs a header row and at least one question.');
+  const headers = rows.shift().map(header => header.trim());
+  return rows.map(cells => Object.fromEntries(headers.map((header, index) => [header, cells[index] || ''])));
+}
+
+async function parseQuestionFile(file) {
+  const text = await file.text();
+  let rows = file.name.toLowerCase().endsWith('.csv') ? parseCsv(text) : JSON.parse(text);
+  rows = Array.isArray(rows) ? rows : rows?.questions;
+  if (!Array.isArray(rows) || !rows.length) throw new Error('Upload a JSON array or CSV containing questions.');
+  return rows.map(row => {
+    let options = row.options;
+    if (typeof options === 'string') { try { options = JSON.parse(options); } catch { options = options.split('|').map(item => item.trim()); } }
+    options ||= ['A', 'B', 'C', 'D'].map(letter => row[`option${letter}`] ?? row[`Option ${letter}`] ?? row[`option_${letter.toLowerCase()}`]);
+    const rawAnswer = row.answer ?? row.correctAnswer;
+    const answer = typeof rawAnswer === 'string' && /^[A-D]$/i.test(rawAnswer.trim()) ? rawAnswer.trim().toUpperCase().charCodeAt(0) - 65 : Number(rawAnswer);
+    return { ...row, options, answer, isPyq: typeof row.isPyq === 'boolean' ? row.isPyq : ['true','yes','1'].includes(String(row.isPyq || '').toLowerCase()) };
+  });
+}
+
+export default function AdminDesk({ user, onQuestionAdded, onQuestionUpdated, onQuestionRemoved, onMaterialAdded, onMaterialRemoved }) {
   const canManageQuestions = ['admin', 'superadmin'].includes(user?.role);
   const canManageMaterials = ['moderator', 'admin', 'superadmin'].includes(user?.role);
   const isSuperAdmin = user?.role === 'superadmin';
   const [questions, setQuestions] = useState([]);
   const [materials, setMaterials] = useState([]);
   const [question, setQuestion] = useState(emptyQuestion);
-  const [bulkText, setBulkText] = useState('');
+  const [bulkFile, setBulkFile] = useState(null);
+  const [editingQuestionId, setEditingQuestionId] = useState('');
+  const [questionSubjectFilter, setQuestionSubjectFilter] = useState('All');
+  const [questionChapterFilter, setQuestionChapterFilter] = useState('All');
   const [material, setMaterial] = useState(emptyMaterial);
   const [pdf, setPdf] = useState(null);
   const [users, setUsers] = useState([]);
@@ -47,23 +82,37 @@ export default function AdminDesk({ user, onQuestionAdded, onQuestionRemoved, on
     event.preventDefault(); setError(''); setMessage(''); setBusy(true);
     try {
       const body = { ...question, answer: 'ABCD'.indexOf(question.answer), sourceUrl: question.sourceUrl || undefined, year: question.year || undefined };
-      const { question: saved } = await api('/api/admin/questions', { method: 'POST', body: JSON.stringify(body) });
-      setQuestions(current => [saved, ...current]); onQuestionAdded?.(saved); setQuestion(emptyQuestion); setMessage('Question added to the shared bank.');
+      const editing = Boolean(editingQuestionId);
+      const { question: saved } = await api('/api/admin/questions' + (editing ? '/' + editingQuestionId : ''), { method: editing ? 'PUT' : 'POST', body: JSON.stringify(body) });
+      if (editing) { setQuestions(current => current.map(item => item._id === saved._id ? saved : item)); onQuestionUpdated?.(saved); }
+      else { setQuestions(current => [saved, ...current]); onQuestionAdded?.(saved); }
+      setQuestion(emptyQuestion); setEditingQuestionId(''); setMessage(editing ? 'Question changes saved.' : 'Question added to the shared bank.');
     } catch (cause) { setError(cause.message); } finally { setBusy(false); }
   }
 
   async function importQuestions(event) {
     event.preventDefault(); setError(''); setMessage('');
-    let parsed;
-    try { parsed = JSON.parse(bulkText); } catch { setError('The bulk import must be valid JSON.'); return; }
-    const rows = Array.isArray(parsed) ? parsed : parsed?.questions;
-    if (!Array.isArray(rows) || !rows.length) { setError('Paste a JSON array of questions, or an object with a questions array.'); return; }
+    if (!bulkFile) { setError('Choose a .json or .csv question file first.'); return; }
     setBusy(true);
     try {
-      const data = await api('/api/admin/questions/bulk', { method: 'POST', body: JSON.stringify({ questions: rows }) });
-      setQuestions(current => [...data.questions, ...current]); data.questions.forEach(item => onQuestionAdded?.(item));
-      setBulkText(''); setMessage(`Added ${data.added} question${data.added === 1 ? '' : 's'}; skipped ${data.skipped} duplicate${data.skipped === 1 ? '' : 's'}.`);
+      const rows = await parseQuestionFile(bulkFile);
+      if (rows.length > 5000) throw new Error('A file can contain up to 5,000 questions at a time.');
+      let added = 0, skipped = 0;
+      for (let index = 0; index < rows.length; index += 25) {
+        const data = await api('/api/admin/questions/bulk', { method: 'POST', body: JSON.stringify({ questions: rows.slice(index, index + 25) }) });
+        added += data.added; skipped += data.skipped;
+        setQuestions(current => [...data.questions, ...current]); data.questions.forEach(item => onQuestionAdded?.(item));
+        setMessage(`Importing ${Math.min(index + 25, rows.length)} / ${rows.length}…`);
+      }
+      setBulkFile(null); const input = document.getElementById('question-import-file'); if (input) input.value = '';
+      setMessage(`Added ${added} question${added === 1 ? '' : 's'}; skipped ${skipped} duplicate${skipped === 1 ? '' : 's'}.`);
     } catch (cause) { setError(cause.message); } finally { setBusy(false); }
+  }
+
+  function editQuestion(item) {
+    setEditingQuestionId(item._id);
+    setQuestion({ ...emptyQuestion, ...item, options: item.options || ['', '', '', ''], answer: 'ABCD'[item.answer] || 'A', sourceUrl: item.sourceUrl || '', year: item.year || '' });
+    document.getElementById('admin-question-editor')?.scrollIntoView({ behavior:'smooth', block:'start' });
   }
 
   async function saveMaterial(event) {
@@ -86,7 +135,7 @@ export default function AdminDesk({ user, onQuestionAdded, onQuestionRemoved, on
 
   async function removeQuestion(id) {
     setError('');
-    try { await api('/api/admin/questions/' + id, { method: 'DELETE' }); setQuestions(current => current.filter(item => item._id !== id)); onQuestionRemoved?.(id); setMessage('Question removed.'); }
+    try { await api('/api/admin/questions/' + id, { method: 'DELETE' }); setQuestions(current => current.filter(item => item._id !== id)); onQuestionRemoved?.(id); if (editingQuestionId === id) { setEditingQuestionId(''); setQuestion(emptyQuestion); } setMessage('Question removed.'); }
     catch (cause) { setError(cause.message); }
   }
   async function removeMaterial(item) {
@@ -107,6 +156,9 @@ export default function AdminDesk({ user, onQuestionAdded, onQuestionRemoved, on
     try { setUserDetails(await api('/api/admin/users/' + id)); } catch (cause) { setError(cause.message); }
   }
 
+  const filteredQuestionChapters = [...new Set(questions.filter(item => questionSubjectFilter === 'All' || item.subject === questionSubjectFilter).map(item => item.chapter))].sort((a,b) => a.localeCompare(b));
+  const visibleQuestions = questions.filter(item => (questionSubjectFilter === 'All' || item.subject === questionSubjectFilter) && (questionChapterFilter === 'All' || item.chapter === questionChapterFilter));
+
   return <section>
     <div className="admin-heading"><div><span className="eyebrow">ROLE-BASED COMMUNITY TOOLS</span><h1>Admin desk.</h1><p>Signed in as <b>{user?.name}</b> · <span className={'role-badge role-' + user?.role}>{user?.role}</span></p></div><span className="micro-label">{user?.role === 'superadmin' ? 'OWNER ACCESS' : user?.role === 'admin' ? 'CONTENT ADMIN' : 'MODERATION'}</span></div>
     {error && <p className="form-error admin-feedback">{error}</p>}{message && <p className="admin-success">{message}</p>}
@@ -120,13 +172,14 @@ export default function AdminDesk({ user, onQuestionAdded, onQuestionRemoved, on
     </section>}
 
     {canManageQuestions && <div className="admin-grid">
-      <form className="panel admin-form" onSubmit={saveQuestion}><div className="panel-title"><div><h2>Add one question</h2><p>Use this for a single reviewed question.</p></div><span className="micro-label">MCQ · 4 OPTIONS</span></div><div className="form-grid"><label>Subject<select value={question.subject} onChange={event => setQuestion(current => ({ ...current, subject: event.target.value, unit: event.target.value === 'Economics' ? units[0] : current.unit }))}>{subjects.map(item => <option key={item}>{item}</option>)}</select></label><label>Unit<input required value={question.unit} onChange={event => setQuestion(current => ({ ...current, unit: event.target.value }))}/></label><label className="span2">Chapter<input required value={question.chapter} onChange={event => setQuestion(current => ({ ...current, chapter: event.target.value }))}/></label><label className="span2">Question<textarea required rows="3" value={question.prompt} onChange={event => setQuestion(current => ({ ...current, prompt: event.target.value }))}/></label>{question.options.map((option, index) => <label key={index}>Option {String.fromCharCode(65 + index)}<input required value={option} onChange={event => setQuestion(current => ({ ...current, options: current.options.map((value, i) => i === index ? event.target.value : value) }))}/></label>)}<label>Correct option<select value={question.answer} onChange={event => setQuestion(current => ({ ...current, answer: event.target.value }))}>{['A','B','C','D'].map(item => <option key={item}>{item}</option>)}</select></label><label>Difficulty<select value={question.difficulty} onChange={event => setQuestion(current => ({ ...current, difficulty: event.target.value }))}><option>Medium</option><option>Hard</option><option>Expert</option></select></label><label>Year<input value={question.year} onChange={event => setQuestion(current => ({ ...current, year: event.target.value }))}/></label><label>Source name<input required value={question.source} onChange={event => setQuestion(current => ({ ...current, source: event.target.value }))}/></label><label className="span2">Source URL<input type="url" value={question.sourceUrl} onChange={event => setQuestion(current => ({ ...current, sourceUrl: event.target.value }))}/></label><label className="span2"><span><input type="checkbox" checked={question.isPyq} onChange={event => setQuestion(current => ({ ...current, isPyq: event.target.checked }))}/> Permission-cleared PYQ</span></label><label className="span2">Explanation<textarea required rows="2" value={question.explanation} onChange={event => setQuestion(current => ({ ...current, explanation: event.target.value }))}/></label></div><button className="btn" disabled={busy}>Add question</button></form>
-      <div className="panel admin-form"><div className="panel-title"><div><h2>Bulk question import</h2><p>Paste a JSON array to add up to 100 questions at once. Answers can be 0–3 or A–D.</p></div><span className="micro-label">BATCH TOOL</span></div><form onSubmit={importQuestions}><textarea className="bulk-json" rows="18" value={bulkText} onChange={event => setBulkText(event.target.value)} placeholder={'[\n  {\n    "subject": "Economics",\n    "unit": "Micro Economics",\n    "chapter": "Demand",\n    "prompt": "A sample question prompt?",\n    "options": ["Option A", "Option B", "Option C", "Option D"],\n    "answer": "B",\n    "explanation": "Explain why B is correct.",\n    "difficulty": "Hard",\n    "source": "Original practice question"\n  }\n]'}/><div className="bulk-actions"><button className="btn" disabled={busy || !bulkText.trim()}>Import questions</button><button className="text-link" type="button" onClick={() => setBulkText('')}>Clear</button></div></form><p className="form-hint">Duplicate prompts are skipped. Only upload question material you created or have permission to republish.</p></div>
+      <form id="admin-question-editor" className="panel admin-form" onSubmit={saveQuestion}><div className="panel-title"><div><h2>{editingQuestionId ? 'Edit question' : 'Add one question'}</h2><p>{editingQuestionId ? 'Update this question in the shared bank.' : 'Use this for a single reviewed question.'}</p></div><span className="micro-label">MCQ · 4 OPTIONS</span></div><div className="form-grid"><label>Subject<select value={question.subject} onChange={event => setQuestion(current => ({ ...current, subject: event.target.value, unit: event.target.value === 'Economics' ? units[0] : current.unit }))}>{subjects.map(item => <option key={item}>{item}</option>)}</select></label><label>Unit<input required value={question.unit} onChange={event => setQuestion(current => ({ ...current, unit: event.target.value }))}/></label><label className="span2">Chapter<input required value={question.chapter} onChange={event => setQuestion(current => ({ ...current, chapter: event.target.value }))}/></label><label className="span2">Question<textarea required rows="3" value={question.prompt} onChange={event => setQuestion(current => ({ ...current, prompt: event.target.value }))}/></label>{question.options.map((option, index) => <label key={index}>Option {String.fromCharCode(65 + index)}<input required value={option} onChange={event => setQuestion(current => ({ ...current, options: current.options.map((value, i) => i === index ? event.target.value : value) }))}/></label>)}<label>Correct option<select value={question.answer} onChange={event => setQuestion(current => ({ ...current, answer: event.target.value }))}>{['A','B','C','D'].map(item => <option key={item}>{item}</option>)}</select></label><label>Difficulty<select value={question.difficulty} onChange={event => setQuestion(current => ({ ...current, difficulty: event.target.value }))}><option>Medium</option><option>Hard</option><option>Expert</option></select></label><label>Year<input value={question.year} onChange={event => setQuestion(current => ({ ...current, year: event.target.value }))}/></label><label>Source name<input required value={question.source} onChange={event => setQuestion(current => ({ ...current, source: event.target.value }))}/></label><label className="span2">Source URL<input type="url" value={question.sourceUrl} onChange={event => setQuestion(current => ({ ...current, sourceUrl: event.target.value }))}/></label><label className="span2"><span><input type="checkbox" checked={question.isPyq} onChange={event => setQuestion(current => ({ ...current, isPyq: event.target.checked }))}/> Permission-cleared PYQ</span></label><label className="span2">Explanation<textarea required rows="2" value={question.explanation} onChange={event => setQuestion(current => ({ ...current, explanation: event.target.value }))}/></label></div><div className="bulk-actions"><button className="btn" disabled={busy}>{editingQuestionId ? 'Save changes' : 'Add question'}</button>{editingQuestionId && <button type="button" className="btn btn-quiet" onClick={() => { setEditingQuestionId(''); setQuestion(emptyQuestion); }}>Cancel edit</button>}</div></form>
+      <div className="panel admin-form"><div className="panel-title"><div><h2>Bulk question import</h2><p>Upload a JSON or CSV file. Files can contain up to 5,000 questions and import in small batches.</p></div><span className="micro-label">FILE IMPORT</span></div><form onSubmit={importQuestions}><label className="span2">Question file<input id="question-import-file" type="file" accept=".json,.csv,application/json,text/csv" onChange={event => setBulkFile(event.target.files?.[0] || null)}/>{bulkFile && <small className="form-hint">{bulkFile.name} · {formatBytes(bulkFile.size)}</small>}</label><div className="bulk-actions"><button className="btn" disabled={busy || !bulkFile}>{busy ? 'Importing…' : 'Import file'}</button><button className="text-link" type="button" disabled={busy} onClick={() => { setBulkFile(null); const input = document.getElementById('question-import-file'); if (input) input.value = ''; }}>Clear</button></div></form><p className="form-hint">CSV headers: subject, unit, chapter, prompt, optionA, optionB, optionC, optionD, answer, explanation. JSON accepts the same question fields. Duplicate prompts are skipped.</p></div>
     </div>}
 
       {canManageMaterials && <div className="admin-grid"><form className="panel admin-form" onSubmit={saveMaterial}><div className="panel-title"><div><h2>Publish study material</h2><p>PDFs appear in the library for the selected subject.</p></div><span className="micro-label">MATERIALS</span></div><div className="form-grid"><label className="span2">Title<input required value={material.title} onChange={event => setMaterial(current => ({ ...current, title: event.target.value }))}/></label><label>Subject<select value={material.subject} onChange={event => setMaterial(current => ({ ...current, subject: event.target.value }))}>{subjects.map(item => <option key={item}>{item}</option>)}</select></label><label>Type<select value={material.kind} onChange={event => { setMaterial(current => ({ ...current, kind: event.target.value })); setPdf(null); }}>{['pdf','notes','video','link'].map(item => <option key={item} value={item}>{item === 'pdf' ? 'PDF upload' : item[0].toUpperCase() + item.slice(1)}</option>)}</select></label><label className="span2">Unit / section<input value={material.unit} onChange={event => setMaterial(current => ({ ...current, unit: event.target.value }))} placeholder="e.g. Micro Economics"/></label>{material.kind === 'pdf' ? <label className="span2">PDF file (max 300 MB)<input id="admin-pdf-file" type="file" accept="application/pdf,.pdf" required onChange={event => setPdf(event.target.files?.[0] || null)}/>{pdf && <small className="form-hint">{pdf.name} · {formatBytes(pdf.size)}</small>}</label> : <label className="span2">Resource URL<input required type="url" value={material.url} onChange={event => setMaterial(current => ({ ...current, url: event.target.value }))}/></label>}<label className="span2">Description<textarea rows="3" value={material.description} onChange={event => setMaterial(current => ({ ...current, description: event.target.value }))}/></label></div><button className="btn" disabled={busy}>{busy ? 'Publishing…' : 'Publish material'}</button></form>
-      <div className="panel admin-form"><div className="panel-title"><div><h2>Published materials</h2><p>Available by subject in the Chapter PYQs library.</p></div><span className="micro-label">{materials.length} SHARED</span></div><div className="admin-content-list">{materials.map(item => <article key={item._id}><span className="mock-icon">{item.kind === 'pdf' ? 'PDF' : '↗'}</span><div className="mock-copy"><b>{item.title}</b><small>{item.subject}{item.unit ? ' · ' + item.unit : ''} · {item.kind}{item.fileSize ? ' · ' + formatBytes(item.fileSize) : ''}</small></div><button className="text-link danger" onClick={() => removeMaterial(item)}>Remove</button></article>)}{!materials.length && <p className="body-muted">No study materials yet.</p>}</div></div></div>}
+      <div className="panel admin-form"><div className="panel-title"><div><h2>Published materials</h2><p>Available on the separate Study Materials page.</p></div><span className="micro-label">{materials.length} SHARED</span></div><div className="admin-content-list">{materials.map(item => <article key={item._id}><span className="mock-icon">{item.kind === 'pdf' ? 'PDF' : '↗'}</span><div className="mock-copy"><b>{item.title}</b><small>{item.subject}{item.unit ? ' · ' + item.unit : ''} · {item.kind}{item.fileSize ? ' · ' + formatBytes(item.fileSize) : ''}</small></div><button className="text-link danger" onClick={() => removeMaterial(item)}>Remove</button></article>)}{!materials.length && <p className="body-muted">No study materials yet.</p>}</div></div></div>}
 
-    {canManageQuestions && <section className="panel admin-form question-bank-panel"><div className="panel-title"><div><h2>Question bank</h2><p>{questions.length} questions loaded. Admins can remove an item.</p></div><span className="micro-label">SHARED BANK</span></div><div className="admin-content-list">{questions.slice(0, 40).map(item => <article key={item._id}><span className="mock-icon">{item.subject?.slice(0, 2).toUpperCase()}</span><div className="mock-copy"><b>{item.chapter} · {item.prompt}</b><small>{item.subject} · {item.unit}</small></div><button className="text-link danger" onClick={() => removeQuestion(item._id)}>Remove</button></article>)}</div></section>}
+    {canManageQuestions && <MusicAdmin />}
+    {canManageQuestions && <section className="panel admin-form question-bank-panel"><div className="panel-title"><div><h2>Question bank</h2><p>{visibleQuestions.length} questions in this category. Select a subject and chapter to edit or remove entries.</p></div><span className="micro-label">SHARED BANK</span></div><div className="question-bank-filters"><label>Subject<select value={questionSubjectFilter} onChange={event => { setQuestionSubjectFilter(event.target.value); setQuestionChapterFilter('All'); }}><option>All</option>{[...new Set(questions.map(item => item.subject))].sort().map(item => <option key={item}>{item}</option>)}</select></label><label>Chapter<select value={questionChapterFilter} onChange={event => setQuestionChapterFilter(event.target.value)}><option>All</option>{filteredQuestionChapters.map(item => <option key={item}>{item}</option>)}</select></label></div><div className="admin-content-list">{visibleQuestions.slice(0, 200).map(item => <article key={item._id}><span className="mock-icon">{item.subject?.slice(0, 2).toUpperCase()}</span><div className="mock-copy"><b>{item.chapter} · {item.prompt}</b><small>{item.subject} · {item.unit}</small></div><div className="question-actions"><button type="button" className="text-link" onClick={() => editQuestion(item)}>Edit</button><button type="button" className="text-link danger" onClick={() => removeQuestion(item._id)}>Remove</button></div></article>)}{!visibleQuestions.length && <p className="body-muted">No questions match this subject and chapter.</p>}</div>{visibleQuestions.length > 200 && <p className="form-hint">Showing the first 200 matches. Narrow the subject or chapter filters to find a question.</p>}</section>}
   </section>;
 }

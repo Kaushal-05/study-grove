@@ -11,7 +11,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { User, Question, Material, Exam, StudyDay, QuestionStar, RoleInvite } from './models.js';
+import { User, Question, Material, Exam, StudyDay, QuestionStar, RoleInvite, SyllabusProgress, MusicTrack } from './models.js';
 import { legacySampleFingerprints } from './legacySampleFingerprints.js';
 
 const app = express();
@@ -235,6 +235,16 @@ app.get('/api/study/today', ready, requireUser, async (req, res) => {
   const day = await getStudyDay(req.user._id, dateKey);
   res.json({ day, streak: await getStreak(req.user._id, dateKey) });
 });
+app.get('/api/study/syllabus', ready, requireUser, async (req, res) => {
+  const progress = await SyllabusProgress.findOneAndUpdate({ userId:req.user._id }, { $setOnInsert:{ completed:[], excludeGeneralTest:true } }, { upsert:true, new:true, setDefaultsOnInsert:true }).select('completed excludeGeneralTest');
+  res.json({ progress });
+});
+app.put('/api/study/syllabus', ready, requireUser, async (req, res) => {
+  const parsed = z.object({ completed:z.array(z.string().trim().min(3).max(240)).max(250).transform(items => [...new Set(items)]), excludeGeneralTest:z.boolean() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error:parsed.error.issues[0].message });
+  const progress = await SyllabusProgress.findOneAndUpdate({ userId:req.user._id }, { $set:parsed.data }, { upsert:true, new:true, runValidators:true });
+  res.json({ progress });
+});
 app.put('/api/study/today', ready, requireUser, async (req, res) => {
   const parsed = z.object({ dateKey:z.string().regex(/^\d{4}-\d{2}-\d{2}$/), targetQuestions:z.number().int().min(1).max(500), targetMinutes:z.number().int().min(5).max(1440) }).safeParse(req.body);
   if (!parsed.success || !isDateKey(parsed.data?.dateKey)) return res.status(400).json({ error: parsed.success ? 'Invalid study date.' : parsed.error.issues[0].message });
@@ -402,6 +412,58 @@ app.post('/api/admin/questions', ready, isAdmin, async (req, res) => {
   const fingerprint = createHash('sha256').update(p.data.prompt.trim().toLowerCase()).digest('hex');
   try { res.status(201).json({ question: await Question.create({ ...p.data, fingerprint, createdBy:req.user._id }) }); }
   catch (e) { if (e.code === 11000) return res.status(409).json({ error:'A question with the same prompt already exists.' }); throw e; }
+});
+app.get('/api/music/tracks', ready, async (req, res) => {
+  const filter = {};
+  if (['lofi','other'].includes(req.query.category)) filter.category = req.query.category;
+  const tracks = await MusicTrack.find(filter).sort({ category:1, title:1 }).select('title category fileName fileSize contentType').lean();
+  res.json({ tracks:tracks.map(track => ({ ...track, streamUrl:`/api/music/tracks/${track._id}/stream` })) });
+});
+app.get('/api/music/tracks/:id/stream', ready, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error:'Track not found.' });
+  const track = await MusicTrack.findById(req.params.id).select('storageKey contentType fileName');
+  if (!track) return res.status(404).json({ error:'Track not found.' });
+  if (!r2Ready()) return res.status(503).json({ error:'Music storage is not configured.' });
+  const command = new GetObjectCommand({ Bucket:r2Bucket, Key:track.storageKey, ResponseContentType:track.contentType, ResponseContentDisposition:`inline; filename="${String(track.fileName).replace(/[\r\n"\\]/g,'_')}"` });
+  res.redirect(302, await getSignedUrl(r2Client, command, { expiresIn:3600 }));
+});
+app.post('/api/admin/music/upload-url', ready, isAdmin, async (req, res) => {
+  if (!r2Ready()) return res.status(503).json({ error:'Cloudflare R2 is not configured. Add the R2 environment variables and redeploy.' });
+  const mimeTypes = ['audio/mpeg','audio/mp4','audio/aac','audio/wav','audio/x-wav','audio/ogg','audio/webm'];
+  const parsed = z.object({ fileName:z.string().trim().min(1).max(255), fileSize:z.number().int().positive().max(100*1024*1024), contentType:z.enum(mimeTypes) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error:parsed.error.issues[0].message });
+  const extension = path.extname(parsed.data.fileName).toLowerCase();
+  if (!['.mp3','.m4a','.aac','.wav','.ogg','.webm'].includes(extension)) return res.status(400).json({ error:'Use MP3, M4A, AAC, WAV, OGG, or WebM audio.' });
+  const key = `music/${randomBytes(24).toString('hex')}${extension}`;
+  const command = new PutObjectCommand({ Bucket:r2Bucket, Key:key, ContentType:parsed.data.contentType, ContentLength:parsed.data.fileSize });
+  res.json({ uploadUrl:await getSignedUrl(r2Client, command, { expiresIn:600 }), storageKey:key });
+});
+app.post('/api/admin/music/tracks', ready, isAdmin, async (req, res) => {
+  if (!r2Ready()) return res.status(503).json({ error:'Cloudflare R2 is not configured.' });
+  const parsed = z.object({ title:z.string().trim().min(2).max(120),category:z.enum(['lofi','other']),fileName:z.string().trim().min(1).max(255),fileSize:z.number().int().positive().max(100*1024*1024),contentType:z.enum(['audio/mpeg','audio/mp4','audio/aac','audio/wav','audio/x-wav','audio/ogg','audio/webm']),storageKey:z.string().regex(/^music\/[a-f0-9]{48}\.(mp3|m4a|aac|wav|ogg|webm)$/) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error:parsed.error.issues[0].message });
+  const uploaded = await r2Client.send(new HeadObjectCommand({ Bucket:r2Bucket, Key:parsed.data.storageKey }));
+  if (uploaded.ContentLength !== parsed.data.fileSize || uploaded.ContentType !== parsed.data.contentType) return res.status(400).json({ error:'The uploaded audio file could not be verified.' });
+  const track = await MusicTrack.create({ ...parsed.data, createdBy:req.user._id });
+  res.status(201).json({ track:{ ...track.toObject(), streamUrl:`/api/music/tracks/${track.id}/stream` } });
+});
+app.delete('/api/admin/music/tracks/:id', ready, isAdmin, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error:'Track not found.' });
+  const track = await MusicTrack.findByIdAndDelete(req.params.id).select('storageKey');
+  if (!track) return res.status(404).json({ error:'Track not found.' });
+  if (r2Ready()) await r2Client.send(new DeleteObjectCommand({ Bucket:r2Bucket, Key:track.storageKey }));
+  res.json({ ok:true });
+});
+app.put('/api/admin/questions/:id', ready, isAdmin, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error:'Question not found.' });
+  const schema = z.object({ subject:z.string().trim().min(2).max(80),unit:z.string().trim().min(2).max(100),chapter:z.string().trim().min(2).max(120),prompt:z.string().trim().min(10).max(5000),options:z.array(z.string().trim().min(1).max(1000)).length(4),answer:z.number().int().min(0).max(3),explanation:z.string().trim().min(5).max(5000),difficulty:z.enum(['Medium','Hard','Expert']).default('Hard'),year:z.string().max(20).optional(),source:z.string().trim().max(160).default('Mocks Arena original practice question'),sourceUrl:z.preprocess(value => value === '' ? undefined : value,z.string().url().optional()),isPyq:z.boolean().default(false) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error:parsed.error.issues[0].message });
+  const fingerprint = createHash('sha256').update(parsed.data.prompt.toLowerCase()).digest('hex');
+  if (await Question.exists({ fingerprint, _id:{ $ne:req.params.id } })) return res.status(409).json({ error:'Another question already uses that prompt.' });
+  const question = await Question.findByIdAndUpdate(req.params.id, { $set:{ ...parsed.data, fingerprint } }, { new:true, runValidators:true });
+  if (!question) return res.status(404).json({ error:'Question not found.' });
+  res.json({ question });
 });
 app.post('/api/admin/questions/bulk', ready, isAdmin, async (req, res) => {
   const questionSchema = z.object({

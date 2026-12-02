@@ -66,6 +66,22 @@ const StudyDaySchema = new mongoose.Schema({
 }, { timestamps: true });
 StudyDaySchema.index({ userId: 1, dateKey: 1 }, { unique: true });
 
+const SyllabusProgressSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, unique: true, index: true },
+  completed: { type: [String], default: [] },
+  excludeGeneralTest: { type: Boolean, default: true },
+}, { timestamps: true });
+
+const MusicTrackSchema = new mongoose.Schema({
+  title: { type: String, required: true, trim: true },
+  category: { type: String, enum: ['lofi', 'other'], required: true, index: true },
+  fileName: { type: String, required: true },
+  contentType: { type: String, required: true },
+  fileSize: { type: Number, required: true },
+  storageKey: { type: String, required: true, unique: true },
+  createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+}, { timestamps: true });
+
 const QuestionStarSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   questionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Question', required: true },
@@ -78,4 +94,6 @@ export const Material = mongoose.models.Material || mongoose.model('Material', M
 export const RoleInvite = mongoose.models.RoleInvite || mongoose.model('RoleInvite', RoleInviteSchema);
 export const Exam = mongoose.models.Exam || mongoose.model('Exam', ExamSchema);
 export const StudyDay = mongoose.models.StudyDay || mongoose.model('StudyDay', StudyDaySchema);
+export const SyllabusProgress = mongoose.models.SyllabusProgress || mongoose.model('SyllabusProgress', SyllabusProgressSchema);
+export const MusicTrack = mongoose.models.MusicTrack || mongoose.model('MusicTrack', MusicTrackSchema);
 export const QuestionStar = mongoose.models.QuestionStar || mongoose.model('QuestionStar', QuestionStarSchema);

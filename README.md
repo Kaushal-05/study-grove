@@ -62,9 +62,13 @@ Email/password has no provider dashboard or third-party API key. MongoDB provide
 
 ## Admin roles and materials
 
-There are three staff roles. `SUPER_ADMIN_EMAILS` is the owner bootstrap list; set it to the owner's sign-in email in `.env` locally and in Vercel Environment Variables, then redeploy. Those accounts get `superadmin` access when MongoDB connects. Keep these emails out of `ADMIN_EMAILS`. Super Admins can inspect user mock history, daily plans, and starred questions, and assign existing users or pending email invites as Admins, Moderators, or Students. Pending role assignments apply when the invited email registers. There is no email invitation sender yet. Admins can add individual or batches of up to 100 questions and publish materials. Moderators can publish or remove study materials, but cannot manage questions or user accounts.
+There are three staff roles. `SUPER_ADMIN_EMAILS` is the owner bootstrap list; set it to the owner's sign-in email in `.env` locally and in Vercel Environment Variables, then redeploy. Those accounts get `superadmin` access when MongoDB connects. Keep these emails out of `ADMIN_EMAILS`. Super Admins can inspect user mock history, daily plans, and starred questions, and assign existing users or pending email invites as Admins, Moderators, or Students. Pending role assignments apply when the invited email registers. There is no email invitation sender yet. Admins can import question files, edit or remove questions, publish study materials, and manage the inbuilt music library. Moderators can publish or remove study materials, but cannot manage questions, music, or user accounts.
 
-PDF study materials are uploaded directly from the browser to a private Cloudflare R2 bucket using a short-lived signed URL. MongoDB stores only the material metadata and R2 object key. The Admin Desk accepts PDFs up to 300 MB; raise that limit only after checking your R2 account limits and your project's abuse protections. Existing PDFs saved in MongoDB remain readable. Deleting an R2-backed material removes its R2 object too. Use batch question JSON in Admin Desk; paste an array with `subject`, `unit`, `chapter`, `prompt`, four `options`, `answer` (0–3 or A–D), and `explanation`. Duplicate prompts are skipped.
+PDF study materials are uploaded directly from the browser to a private Cloudflare R2 bucket using short-lived signed URLs. MongoDB stores the material metadata and R2 object key; existing PDFs stored in MongoDB remain readable. Study materials have their own subject-filtered library page, separate from Chapter PYQs. The Admin Desk accepts PDFs up to 300 MB.
+
+Admins can upload question banks as JSON or CSV files with up to 5,000 questions per file; the client imports in batches of 25. JSON rows use `subject`, `unit`, `chapter`, `prompt`, four `options`, `answer` (0–3 or A–D), and `explanation`. CSV headers can use `optionA`, `optionB`, `optionC`, and `optionD` instead of `options`. Duplicate prompts are skipped. Admins can filter the question bank by subject and chapter, edit entries, and remove them.
+
+Progress & history includes a Class XII syllabus checklist. It saves locally for guests and syncs to MongoDB for signed-in accounts. The General Test can be excluded from the completion percentage. Admins can add custom audio tracks in the music library under Lofi or Other; audio files are stored in R2, with a 100 MB per-track cap. The player includes a separate YouTube tab for personal playlists.
 
 ### Configure Cloudflare R2
 
@@ -72,7 +76,7 @@ PDF study materials are uploaded directly from the browser to a private Cloudfla
 2. Create an R2 API token with **Object Read & Write** permission scoped only to this bucket. Copy the Account ID, Access Key ID, and Secret Access Key when shown; the secret is shown only once.
 3. Set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_BUCKET_NAME` in local `.env` and in Vercel → Project Settings → Environment Variables (Production, and Preview if needed). Keep these server-only; never prefix them with `VITE_`.
 4. In the bucket's CORS policy, allow your exact site origin(s), `PUT` and `GET` methods, and the `Content-Type` request header. For local development, allow `http://localhost:5173`; for production, allow your Vercel deployment origin. Save the policy.
-5. Redeploy the Vercel project. Admin Desk will request a 10-minute upload URL, send the PDF directly to R2, then save the metadata in MongoDB. Downloads use 5-minute signed URLs.
+5. Redeploy the Vercel project. Admin Desk requests 10-minute upload URLs for PDFs and audio, sends files directly to R2, then saves metadata in MongoDB. Downloads and playback use temporary signed URLs.
 
 The free R2 allowance and account limits can change; see [Cloudflare R2 pricing](https://developers.cloudflare.com/r2/pricing/). Monitor usage in Cloudflare. The app currently caps individual PDF files at 300 MB.
 
