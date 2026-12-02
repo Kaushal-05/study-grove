@@ -3,6 +3,8 @@ import mongoose from 'mongoose';
 const UserSchema = new mongoose.Schema({
   name: { type: String, required: true, trim: true },
   email: { type: String, trim: true, lowercase: true, sparse: true, unique: true },
+  emailVerified: { type: Boolean, default: false },
+  staffRoleApproved: { type: Boolean, default: false },
   passwordHash: String,
   avatar: String,
   role: { type: String, enum: ['student', 'moderator', 'admin', 'superadmin'], default: 'student' },
@@ -48,6 +50,7 @@ const RoleInviteSchema = new mongoose.Schema({
 
 const ExamSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', index: true },
+  guestSessionKey: { type: String, select: false },
   title: String,
   questionKeys: [String],
   answers: { type: Map, of: Number },
@@ -88,6 +91,13 @@ const QuestionStarSchema = new mongoose.Schema({
 }, { timestamps: true });
 QuestionStarSchema.index({ userId: 1, questionId: 1 }, { unique: true });
 
+const RequestCounterSchema = new mongoose.Schema({
+  key:{ type:String, required:true, unique:true },
+  count:{ type:Number },
+  expiresAt:{ type:Date, required:true },
+}, { versionKey:false });
+RequestCounterSchema.index({ expiresAt:1 }, { expireAfterSeconds:0 });
+
 export const User = mongoose.models.User || mongoose.model('User', UserSchema);
 export const Question = mongoose.models.Question || mongoose.model('Question', QuestionSchema);
 export const Material = mongoose.models.Material || mongoose.model('Material', MaterialSchema);
@@ -97,3 +107,4 @@ export const StudyDay = mongoose.models.StudyDay || mongoose.model('StudyDay', S
 export const SyllabusProgress = mongoose.models.SyllabusProgress || mongoose.model('SyllabusProgress', SyllabusProgressSchema);
 export const MusicTrack = mongoose.models.MusicTrack || mongoose.model('MusicTrack', MusicTrackSchema);
 export const QuestionStar = mongoose.models.QuestionStar || mongoose.model('QuestionStar', QuestionStarSchema);
+export const RequestCounter = mongoose.models.RequestCounter || mongoose.model('RequestCounter', RequestCounterSchema);

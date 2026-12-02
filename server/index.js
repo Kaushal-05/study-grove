@@ -11,14 +11,19 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { User, Question, Material, Exam, StudyDay, QuestionStar, RoleInvite, SyllabusProgress, MusicTrack } from './models.js';
+import { User, Question, Material, Exam, StudyDay, QuestionStar, RoleInvite, SyllabusProgress, MusicTrack, RequestCounter } from './models.js';
 import { legacySampleFingerprints } from './legacySampleFingerprints.js';
 
 const app = express();
+const httpUrl = z.string().trim().max(2048).url().refine(value => ['http:','https:'].includes(new URL(value).protocol), 'URL must use HTTP or HTTPS.');
 const port = Number(process.env.PORT || 4000);
 const mongoUri = process.env.MONGODB_URI;
 const origin = process.env.APP_ORIGIN || 'http://localhost:5173';
-if (process.env.NODE_ENV === 'production' && mongoUri && !process.env.SESSION_SECRET) throw new Error('Set SESSION_SECRET before starting Mocks Arena in production.');
+const isProduction = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+const sessionSecret = process.env.SESSION_SECRET || 'local-development-secret-change-before-deploying';
+if (isProduction && !mongoUri) throw new Error('Set MONGODB_URI before starting Mocks Arena in production.');
+if (isProduction && (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.trim().length < 32 || /replace-with|change-before-deploying/i.test(process.env.SESSION_SECRET))) throw new Error('Set a unique random SESSION_SECRET of at least 32 characters in production.');
+if (isProduction && (!process.env.APP_ORIGIN || new URL(origin).protocol !== 'https:' || new URL(origin).pathname !== '/' || new URL(origin).search || new URL(origin).hash)) throw new Error('Set APP_ORIGIN to the HTTPS origin of the production site.');
 const admins = new Set((process.env.ADMIN_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
 const superAdmins = new Set((process.env.SUPER_ADMIN_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
 const r2Bucket = process.env.R2_BUCKET_NAME;
@@ -27,15 +32,64 @@ const r2Client = process.env.R2_ACCOUNT_ID && process.env.R2_ACCESS_KEY_ID && pr
   : null;
 const r2Ready = () => Boolean(r2Client && r2Bucket);
 app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.set({ 'X-Content-Type-Options':'nosniff', 'X-Frame-Options':'DENY', 'Referrer-Policy':'strict-origin-when-cross-origin', 'Permissions-Policy':'camera=(), microphone=(), geolocation=()' });
+  if(req.path.startsWith('/api/')) res.setHeader('Cache-Control','no-store');
+  if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  if (!['GET','HEAD','OPTIONS'].includes(req.method)) {
+    const requestOrigin = req.get('origin');
+    const expectedOrigin = `${req.protocol}://${req.get('host')}`;
+    let normalizedOrigin = '';
+    try { normalizedOrigin = new URL(requestOrigin).origin; } catch {}
+    if (!normalizedOrigin || (normalizedOrigin !== new URL(origin).origin && normalizedOrigin !== expectedOrigin)) return res.status(403).json({ error:'This request origin is not allowed.' });
+  }
+  next();
+});
 app.use(express.json({ limit: '4.2mb' }));
+const rateBuckets = new Map();
+let rateCounter = 0;
+function rateLimit(key, max, windowMs) {
+  return async (req, res, next) => {
+    const now = Date.now(), windowId = Math.floor(now / windowMs), ip = req.ip || 'unknown';
+    const bucketKeys=[`${key}:${ip}:${windowId}`];
+    if(key==='login' && typeof req.body?.email==='string') bucketKeys.push(`login-account:${createHash('sha256').update(req.body.email.trim().toLowerCase()).digest('hex')}:${ip}:${windowId}`);
+    try {
+      let count, resetAt = (windowId + 1) * windowMs;
+      for(const bucketKey of bucketKeys){
+        if (mongoose.connection.readyState === 1) {
+          const hashedKey = createHash('sha256').update(sessionSecret+bucketKey).digest('hex');
+          let counter;
+          try { counter = await RequestCounter.findOneAndUpdate({key:hashedKey},{$inc:{count:1},$setOnInsert:{expiresAt:new Date(resetAt+60000)}},{upsert:true,new:true,setDefaultsOnInsert:true}); }
+          catch (error) { if(error.code!==11000)throw error; counter=await RequestCounter.findOneAndUpdate({key:hashedKey},{$inc:{count:1}},{new:true}); }
+          count=counter.count;
+        } else {
+          let bucket=rateBuckets.get(bucketKey);
+          if(!bucket){bucket={count:0,resetAt};rateBuckets.set(bucketKey,bucket);}
+          count=++bucket.count;
+          if(++rateCounter%512===0)for(const[id,value]of rateBuckets)if(value.resetAt<=now)rateBuckets.delete(id);
+          if(rateBuckets.size>20000)rateBuckets.delete(rateBuckets.keys().next().value);
+        }
+        if(count>max){res.setHeader('Retry-After',String(Math.max(1,Math.ceil((resetAt-now)/1000))));return res.status(429).json({error:'Too many attempts. Please wait a little and try again.'});}
+      }
+      next();
+    } catch(error){next(error);}
+  };
+}
 let mongoConnection;
 async function connectMongo() {
   if (!mongoUri) throw new Error('MongoDB is not configured. Add MONGODB_URI to the deployment environment.');
   if (mongoose.connection.readyState === 1) return;
   mongoConnection ||= mongoose.connect(mongoUri).then(async () => {
+    await RequestCounter.createIndexes();
     await Question.deleteMany({ fingerprint: { $in: legacySampleFingerprints } });
-    if (admins.size) await User.updateMany({ email: { $in: [...admins], $nin: [...superAdmins] } }, { $set: { role: 'admin' } });
-    if (superAdmins.size) await User.updateMany({ email: { $in: [...superAdmins] } }, { $set: { role: 'superadmin' } });
+    await User.updateMany({ emailVerified:{ $exists:false }, email:{ $type:'string' }, providers:{ $elemMatch:{ provider:{ $in:['google','discord'] } } } }, { $set:{ emailVerified:true } });
+    await User.updateMany({ role:{ $in:['moderator','admin','superadmin'] }, emailVerified:true, staffRoleApproved:{ $ne:true }, providers:{ $elemMatch:{ provider:{ $in:['google','discord'] } } } }, { $set:{ staffRoleApproved:true } });
+    await User.updateMany({ role:{ $in:['moderator','admin','superadmin'] }, staffRoleApproved:{ $ne:true } }, { $set:{ role:'student' } });
+    const bootstrapEmails=[...new Set([...admins,...superAdmins])];
+    if(bootstrapEmails.length) await User.updateMany({email:{$in:bootstrapEmails},emailVerified:{$ne:true},role:{$in:['admin','superadmin']}},{$set:{role:'student'}});
+    if (admins.size) await User.updateMany({ email: { $in: [...admins], $nin: [...superAdmins] }, emailVerified:true }, { $set: { role: 'admin', staffRoleApproved:true } });
+    if (superAdmins.size) await User.updateMany({ email: { $in: [...superAdmins] }, emailVerified:true }, { $set: { role: 'superadmin', staffRoleApproved:true } });
   }).catch(error => { mongoConnection = undefined; throw error; });
   await mongoConnection;
 }
@@ -46,14 +100,25 @@ app.use(async (_req, res, next) => {
 });
 app.use(session({
   name: 'mocksarena.sid',
-  secret: process.env.SESSION_SECRET || 'local-development-secret-change-before-deploying',
+  secret: sessionSecret,
   resave: false,
   saveUninitialized: false,
   store: mongoUri ? MongoStore.create({ mongoUrl: mongoUri, collectionName: 'sessions', ttl: 60 * 60 * 24 * 14 }) : undefined,
-  cookie: { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 1000 * 60 * 60 * 24 * 14 },
+  cookie: { httpOnly: true, sameSite: 'lax', secure: isProduction, maxAge: 1000 * 60 * 60 * 24 * 14, path:'/' },
 }));
 app.use(passport.initialize());
 app.use(passport.session());
+function forwardAsync(handler) {
+  if (handler.length === 4) return handler;
+  return function wrappedRouteHandler(req,res,next) {
+    try { const result=handler(req,res,next); if(result && typeof result.then==='function') result.catch(next); return result; }
+    catch(error){ next(error); }
+  };
+}
+for (const method of ['get','post','put','patch','delete']) {
+  const register=app[method].bind(app);
+  app[method]=function registerSafeRoute(path,...handlers) { return register(path,...handlers.map(handler=>Array.isArray(handler)?handler.map(forwardAsync):forwardAsync(handler))); };
+}
 passport.serializeUser((user, done) => done(null, user.id));
 passport.deserializeUser(async (id, done) => { try { done(null, await User.findById(id)); } catch (e) { done(e); } });
 
@@ -75,6 +140,11 @@ async function roleForEmail(email) {
 }
 const isDateKey = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value + 'T00:00:00Z')) && new Date(value + 'T00:00:00Z').toISOString().slice(0,10) === value;
 const getStudyDay = (userId, dateKey) => StudyDay.findOneAndUpdate({ userId, dateKey }, { $setOnInsert: { targetQuestions: 20, targetMinutes: 60, questionsDone: 0, minutesDone: 0, tasks: [] } }, { upsert: true, new: true, setDefaultsOnInsert: true });
+function guestExamKey(req) {
+  if (req.isAuthenticated?.()) return undefined;
+  req.session.guestExamKey ||= randomBytes(32).toString('hex');
+  return req.session.guestExamKey;
+}
 function previousDateKey(dateKey) { const date = new Date(dateKey + 'T00:00:00Z'); date.setUTCDate(date.getUTCDate() - 1); return date.toISOString().slice(0, 10); }
 async function getStreak(userId, dateKey) {
   const days = await StudyDay.find({ userId, dateKey:{ $lte:dateKey }, $or: [{ questionsDone: { $gt: 0 } }, { minutesDone: { $gt: 0 } }, { tasks: { $elemMatch: { done: true } } }] }).sort({ dateKey: -1 }).limit(500).select('dateKey').lean();
@@ -93,10 +163,16 @@ async function oauthUser(provider, profile, done) {
     const email = profile.emailVerified ? (profile.emails?.[0]?.value || '').trim().toLowerCase() : '';
     let user = await User.findOne({ providers: { $elemMatch: { provider, providerId } } });
     if (!user && email) user = await User.findOne({ email });
-    if (!user) user = new User({ name: profile.displayName || profile.username || provider, email: email || undefined, avatar: profile.photos?.[0]?.value || '', role: await roleForEmail(email) });
+    if (!user) {
+      const assignedRole=await roleForEmail(email);
+      user = new User({ name: profile.displayName || profile.username || provider, email: email || undefined, emailVerified:Boolean(email), staffRoleApproved:assignedRole!=='student', avatar: profile.photos?.[0]?.value || '', role:assignedRole });
+    }
     if (!user.providers.some(x => x.provider === provider && x.providerId === providerId)) user.providers.push({ provider, providerId });
-    if (email && !user.email) user.email = email;
-    if (user.email && admins.has(user.email)) user.role = 'admin';
+    if (email) {
+      if (!user.email) user.email = email;
+      user.emailVerified = true;
+      if (user.role === 'student') { const assignedRole = await roleForEmail(email); if (assignedRole !== 'student') { user.role = assignedRole; user.staffRoleApproved = true; } }
+    }
     await user.save();
     done(null, user);
   } catch (error) { done(error); }
@@ -110,24 +186,30 @@ const oauthConfigured = {
 
 app.get('/api/health', (_req, res) => res.json({ ok: true, database: mongoose.connection.readyState === 1 ? 'connected' : 'offline', oauth: oauthConfigured }));
 app.get('/api/auth/me', (req, res) => res.json({ user: req.isAuthenticated?.() ? safeUser(req.user) : null }));
-app.post('/api/auth/register', ready, async (req, res, next) => {
+app.post('/api/auth/register', ready, rateLimit('register', 8, 60 * 60 * 1000), async (req, res, next) => {
   try {
     const body = z.object({ name: z.string().trim().min(2).max(60), email: z.string().trim().email().max(254), password: z.string().min(8).max(128) }).parse(req.body);
     const email = body.email.toLowerCase();
     if (await User.exists({ email })) return res.status(409).json({ error: 'An account with that email already exists.' });
-    const user = await User.create({ name: body.name, email, passwordHash: await bcrypt.hash(body.password, 12), role: await roleForEmail(email) });
-    req.login(user, error => error ? next(error) : res.status(201).json({ user: safeUser(user) }));
+    const user = await User.create({ name: body.name, email, emailVerified:false, staffRoleApproved:false, passwordHash: await bcrypt.hash(body.password, 12), role:'student' });
+    req.login(user, { keepSessionInfo:true }, error => error ? next(error) : res.status(201).json({ user: safeUser(user) }));
   } catch (error) { error.name === 'ZodError' ? res.status(400).json({ error: error.issues[0].message }) : next(error); }
 });
-app.post('/api/auth/login', ready, async (req, res, next) => {
+app.post('/api/auth/login', ready, rateLimit('login', 10, 15 * 60 * 1000), async (req, res, next) => {
   try {
-    const body = z.object({ email: z.string().email(), password: z.string().min(1) }).parse(req.body);
+    const body = z.object({ email: z.string().trim().email().max(254), password: z.string().min(1).max(128) }).parse(req.body);
     const user = await User.findOne({ email: body.email.toLowerCase() });
     if (!user?.passwordHash || !await bcrypt.compare(body.password, user.passwordHash)) return res.status(401).json({ error: 'Email or password is incorrect.' });
-    req.login(user, error => error ? next(error) : res.json({ user: safeUser(user) }));
+    req.login(user, { keepSessionInfo:true }, error => error ? next(error) : res.json({ user: safeUser(user) }));
   } catch (error) { error.name === 'ZodError' ? res.status(400).json({ error: error.issues[0].message }) : next(error); }
 });
-app.post('/api/auth/logout', (req, res, next) => req.logout(error => error ? next(error) : req.session.destroy(() => res.clearCookie('mocksarena.sid').json({ ok: true }))));
+app.post('/api/auth/logout', (req, res, next) => req.logout(error => {
+  if (error) return next(error);
+  req.session.destroy(destroyError => {
+    if (destroyError) return next(destroyError);
+    res.clearCookie('mocksarena.sid', { path:'/', httpOnly:true, sameSite:'lax', secure:isProduction }).json({ ok:true });
+  });
+}));
 const providers = {
   google: { authorize:'https://accounts.google.com/o/oauth2/v2/auth', token:'https://oauth2.googleapis.com/token', user:'https://openidconnect.googleapis.com/v1/userinfo', scope:'openid profile email' },
   discord: { authorize:'https://discord.com/oauth2/authorize', token:'https://discord.com/api/oauth2/token', user:'https://discord.com/api/users/@me', scope:'identify email' },
@@ -139,7 +221,7 @@ function oauthCredentials(provider) {
   return { id:process.env[prefix+'_CLIENT_ID'], secret:process.env[prefix+'_CLIENT_SECRET'], callback:process.env[prefix+'_CALLBACK_URL'] };
 }
 for (const provider of Object.keys(providers)) {
-  app.get('/api/auth/' + provider, async (req, res) => {
+  app.get('/api/auth/' + provider, rateLimit('oauth-'+provider, 25, 15 * 60 * 1000), async (req, res) => {
     const config = oauthCredentials(provider);
     if (!oauthConfigured[provider] || !config.callback) return res.status(501).json({ error:provider+' sign-in is not configured. Add its OAuth credentials to .env.' });
     const state = randomBytes(24).toString('hex');
@@ -176,7 +258,7 @@ for (const provider of Object.keys(providers)) {
           ? { id:raw.id, displayName:raw.global_name||raw.username, emailVerified:raw.verified === true, emails:raw.email?[{value:raw.email}]:[], photos:raw.avatar?[{value:'https://cdn.discordapp.com/avatars/'+raw.id+'/'+raw.avatar+'.png'}]:[] }
           : { id:raw.id, username:raw.name, displayName:raw.name, emailVerified:false, emails:[], photos:[] };
       const user = await new Promise((resolve, reject) => oauthUser(provider, profile, (error, value) => error ? reject(error) : resolve(value)));
-      req.login(user, error => error ? next(error) : res.redirect(origin + '/?auth=success'));
+      req.login(user, { keepSessionInfo:true }, error => error ? next(error) : res.redirect(origin + '/?auth=success'));
     } catch (error) {
       console.error(provider + ' OAuth failed:', error.message);
       res.redirect(origin + '/?auth=error&provider=' + encodeURIComponent(provider));
@@ -184,7 +266,7 @@ for (const provider of Object.keys(providers)) {
   });
 }
 
-app.get('/api/questions', ready, async (req, res) => {
+app.get('/api/questions', ready, rateLimit('questions-read', 180, 60 * 1000), async (req, res) => {
   const query = {};
   if (req.query.subject) query.subject = req.query.subject;
   if (req.query.unit) query.unit = req.query.unit;
@@ -203,13 +285,13 @@ app.get('/api/community', ready, async (_req, res) => {
   ].sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 12);
   res.json({ activity });
 });
-app.get('/api/materials', ready, async (req, res) => {
+app.get('/api/materials', ready, rateLimit('materials-read', 120, 60 * 1000), async (req, res) => {
   const filter = {};
   if (req.query.subject) filter.subject = req.query.subject;
   const materials = await Material.find(filter).sort({ createdAt: -1 }).limit(100).lean();
   res.json({ materials: materials.map(item => ({ ...item, fileUrl: item.fileName ? `/api/materials/${item._id}/file` : undefined })) });
 });
-app.get('/api/materials/:id/file', ready, async (req, res) => {
+app.get('/api/materials/:id/file', ready, rateLimit('material-file', 120, 60 * 1000), async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'Material file not found.' });
   const material = await Material.findById(req.params.id).select('+fileData fileName fileSize kind storageKey');
   if (!material || !['pdf','notes'].includes(material.kind) || !material.fileName) return res.status(404).json({ error: 'Material file not found.' });
@@ -292,7 +374,7 @@ app.delete('/api/questions/:id/star', ready, requireUser, async (req, res) => {
   res.json({ starred:false });
 });
 
-app.post('/api/exams/revision', ready, async (req, res) => {
+app.post('/api/exams/revision', ready, rateLimit('exam-revision', 30, 15 * 60 * 1000), async (req, res) => {
   const parsed = z.object({ mode:z.enum(['mistakes','starred']), questionIds:z.array(z.string()).max(10000).optional() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error:parsed.error.issues[0].message });
   const { mode } = parsed.data;
@@ -313,11 +395,11 @@ app.post('/api/exams/revision', ready, async (req, res) => {
   const questions = await Question.find({ _id:{ $in:questionIds } }).lean();
   if (!questions.length) return res.status(404).json({ error:'Those questions are no longer available in the bank.' });
   const title = mode==='mistakes' ? 'Mistakes-only revision' : 'Starred questions revision';
-  const exam = await Exam.create({ userId:req.user?._id, title, questionKeys:questions.map(q=>String(q._id)), answers:{} });
+  const exam = await Exam.create({ userId:req.user?._id, guestSessionKey:guestExamKey(req), title, questionKeys:questions.map(q=>String(q._id)), answers:{} });
   res.status(201).json({ examId:exam.id, title, durationMinutes:Math.max(10,Math.round(questions.length*1.2)), questions:questions.map(q=>({ id:String(q._id),subject:q.subject,unit:q.unit,chapter:q.chapter,prompt:q.prompt,options:q.options,difficulty:q.difficulty,year:q.year,source:q.source,sourceUrl:q.sourceUrl,isPyq:q.isPyq })) });
 });
 
-app.post('/api/exams/build', ready, async (req, res) => {
+app.post('/api/exams/build', ready, rateLimit('exam-build', 30, 15 * 60 * 1000), async (req, res) => {
   const schema = z.object({ subjects: z.array(z.string().min(1)).min(1).max(8), units: z.array(z.string()).default([]), count: z.number().int().min(5).max(100).default(50), durationMinutes: z.number().int().min(10).max(180).default(60) });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0].message });
@@ -327,14 +409,17 @@ app.post('/api/exams/build', ready, async (req, res) => {
   const available = await Question.countDocuments(query);
   if (available < count) return res.status(409).json({ error: 'This selection has ' + available + ' unique questions. Add more questions in the admin bank or choose a smaller paper.', availableCount: available });
   const questions = await Question.aggregate([{ $match: query }, { $sample: { size: count } }]);
-  const exam = await Exam.create({ userId: req.user?._id, title: subjects.length === 1 ? subjects[0] + ' CUET mock' : subjects.join(' + ') + ' combination mock', questionKeys: questions.map(q => String(q._id)), answers: {} });
+  const exam = await Exam.create({ userId: req.user?._id, guestSessionKey:guestExamKey(req), title: subjects.length === 1 ? subjects[0] + ' CUET mock' : subjects.join(' + ') + ' combination mock', questionKeys: questions.map(q => String(q._id)), answers: {} });
   res.status(201).json({ examId: exam.id, title: exam.title, durationMinutes, questions: questions.map(q => ({ id: String(q._id), subject: q.subject, unit: q.unit, chapter: q.chapter, prompt: q.prompt, options: q.options, difficulty: q.difficulty, year: q.year, source: q.source, sourceUrl: q.sourceUrl, isPyq: q.isPyq })) });
 });
-app.post('/api/exams/:id/submit', ready, async (req, res) => {
-  const exam = await Exam.findById(req.params.id);
-  if (!exam || (exam.userId && String(exam.userId) !== String(req.user?._id))) return res.status(404).json({ error: 'Exam session not found.' });
+app.post('/api/exams/:id/submit', ready, rateLimit('exam-submit', 60, 15 * 60 * 1000), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error:'Exam session not found.' });
+  const exam = await Exam.findById(req.params.id).select('+guestSessionKey');
+  if (!exam || (exam.userId ? String(exam.userId) !== String(req.user?._id) : !exam.guestSessionKey || exam.guestSessionKey !== req.session.guestExamKey)) return res.status(404).json({ error: 'Exam session not found.' });
   if (exam.result) return res.json({ result: exam.result });
-  const answers = req.body.answers || {};
+  const answerParse = z.record(z.string().regex(/^(0|[1-9]\d*)$/), z.number().int().min(0).max(3)).safeParse(req.body?.answers ?? {});
+  if (!answerParse.success || Object.keys(answerParse.data || {}).some(index => Number(index) >= exam.questionKeys.length)) return res.status(400).json({ error:'Answers must contain valid option numbers for this exam.' });
+  const answers = answerParse.data;
   const questions = await Question.find({ _id: { $in: exam.questionKeys } }).lean();
   const byId = new Map(questions.map(q => [String(q._id), q]));
   const review = exam.questionKeys.map((id, index) => {
@@ -383,6 +468,7 @@ app.post('/api/admin/users/assign', ready, isSuperAdmin, async (req, res) => {
   if (user?.role === 'superadmin') return res.status(400).json({ error: 'A Super Admin role cannot be changed here.' });
   if (user) {
     user.role = parsed.data.role;
+    user.staffRoleApproved = parsed.data.role !== 'student';
     await user.save();
     await RoleInvite.deleteOne({ email });
     return res.json({ user: safeUser(user), pending: false });
@@ -410,7 +496,7 @@ app.post('/api/admin/materials/upload-url', ready, canManageMaterials, async (re
 
 app.get('/api/admin/questions', ready, isAdmin, async (_req, res) => res.json({ questions: await Question.find().sort({ updatedAt: -1 }).limit(500).lean() }));
 app.post('/api/admin/questions', ready, isAdmin, async (req, res) => {
-  const schema = z.object({ subject:z.string().min(2),unit:z.string().min(2),chapter:z.string().min(2),prompt:z.string().min(10),options:z.array(z.string().min(1)).length(4),answer:z.number().int().min(0).max(3),explanation:z.string().min(5),difficulty:z.enum(['Medium','Hard','Expert']).default('Hard'),year:z.string().optional(),source:z.string().max(160).default('Mocks Arena original practice question'),sourceUrl:z.string().url().optional(),isPyq:z.boolean().default(false) });
+  const schema = z.object({ subject:z.string().min(2),unit:z.string().min(2),chapter:z.string().min(2),prompt:z.string().min(10),options:z.array(z.string().min(1)).length(4),answer:z.number().int().min(0).max(3),explanation:z.string().min(5),difficulty:z.enum(['Medium','Hard','Expert']).default('Hard'),year:z.string().optional(),source:z.string().max(160).default('Mocks Arena original practice question'),sourceUrl:httpUrl.optional(),isPyq:z.boolean().default(false) });
   const p = schema.safeParse(req.body); if (!p.success) return res.status(400).json({ error:p.error.issues[0].message });
   const fingerprint = createHash('sha256').update(p.data.prompt.trim().toLowerCase()).digest('hex');
   try { res.status(201).json({ question: await Question.create({ ...p.data, fingerprint, createdBy:req.user._id }) }); }
@@ -459,7 +545,7 @@ app.delete('/api/admin/music/tracks/:id', ready, isAdmin, async (req, res) => {
 });
 app.put('/api/admin/questions/:id', ready, isAdmin, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error:'Question not found.' });
-  const schema = z.object({ subject:z.string().trim().min(2).max(80),unit:z.string().trim().min(2).max(100),chapter:z.string().trim().min(2).max(120),prompt:z.string().trim().min(10).max(5000),options:z.array(z.string().trim().min(1).max(1000)).length(4),answer:z.number().int().min(0).max(3),explanation:z.string().trim().min(5).max(5000),difficulty:z.enum(['Medium','Hard','Expert']).default('Hard'),year:z.string().max(20).optional(),source:z.string().trim().max(160).default('Mocks Arena original practice question'),sourceUrl:z.preprocess(value => value === '' ? undefined : value,z.string().url().optional()),isPyq:z.boolean().default(false) });
+  const schema = z.object({ subject:z.string().trim().min(2).max(80),unit:z.string().trim().min(2).max(100),chapter:z.string().trim().min(2).max(120),prompt:z.string().trim().min(10).max(5000),options:z.array(z.string().trim().min(1).max(1000)).length(4),answer:z.number().int().min(0).max(3),explanation:z.string().trim().min(5).max(5000),difficulty:z.enum(['Medium','Hard','Expert']).default('Hard'),year:z.string().max(20).optional(),source:z.string().trim().max(160).default('Mocks Arena original practice question'),sourceUrl:z.preprocess(value => value === '' ? undefined : value,httpUrl.optional()),isPyq:z.boolean().default(false) });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error:parsed.error.issues[0].message });
   const fingerprint = createHash('sha256').update(parsed.data.prompt.toLowerCase()).digest('hex');
@@ -474,7 +560,7 @@ app.post('/api/admin/questions/bulk', ready, isAdmin, async (req, res) => {
     prompt: z.string().trim().min(10).max(5000), options: z.array(z.string().trim().min(1).max(1000)).length(4),
     answer: z.preprocess(value => typeof value === 'string' && /^[A-D]$/i.test(value) ? value.toUpperCase().charCodeAt(0) - 65 : value, z.number().int().min(0).max(3)),
     explanation: z.string().trim().min(5).max(5000), difficulty: z.enum(['Medium', 'Hard', 'Expert']).default('Hard'), year: z.string().max(20).optional(),
-    source: z.string().trim().max(160).default('Mocks Arena original practice question'), sourceUrl: z.preprocess(value => value === '' ? undefined : value, z.string().url().optional()), isPyq: z.boolean().default(false),
+    source: z.string().trim().max(160).default('Mocks Arena original practice question'), sourceUrl: z.preprocess(value => value === '' ? undefined : value, httpUrl.optional()), isPyq: z.boolean().default(false),
   });
   const parsed = z.object({ questions: z.array(questionSchema).min(1).max(100) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0].message });
@@ -500,7 +586,7 @@ app.delete('/api/admin/materials/:id', ready, canManageMaterials, async (req, re
   res.json({ ok: true });
 });
 app.post('/api/admin/materials', ready, canManageMaterials, async (req, res) => {
-  const p = z.object({ title:z.string().trim().min(3).max(160),description:z.string().max(1000).optional(),subject:z.string().trim().min(2).max(80),unit:z.string().max(100).optional(),kind:z.enum(['notes','video','link','pdf']).default('notes'),url:z.preprocess(value => value === '' ? undefined : value, z.string().url().optional()),fileName:z.string().max(255).optional(),fileSize:z.number().int().positive().max(300 * 1024 * 1024).optional(),storageKey:z.string().regex(/^materials\/[a-f0-9]{48}\.(pdf|txt|md)$/).optional() }).safeParse(req.body);
+  const p = z.object({ title:z.string().trim().min(3).max(160),description:z.string().max(1000).optional(),subject:z.string().trim().min(2).max(80),unit:z.string().max(100).optional(),kind:z.enum(['notes','video','link','pdf']).default('notes'),url:z.preprocess(value => value === '' ? undefined : value, httpUrl.optional()),fileName:z.string().max(255).optional(),fileSize:z.number().int().positive().max(300 * 1024 * 1024).optional(),storageKey:z.string().regex(/^materials\/[a-f0-9]{48}\.(pdf|txt|md)$/).optional() }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error:p.error.issues[0].message });
   let fileName, fileSize, storageKey;
   if (['pdf','notes'].includes(p.data.kind) && p.data.storageKey) {

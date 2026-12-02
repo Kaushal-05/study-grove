@@ -7,6 +7,7 @@ const economicsUnits = ['Micro Economics', 'Macro Economics', 'Indian Economic D
 const subjectIcon = { Economics: '↗', Accountancy: '▤', 'Business Studies': '▧', English: 'Aa', 'General Test': '◎' };
 const localDateKey = () => { const d=new Date(); return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-'); };
 const starredStorageKey = userId => userId ? 'mocks-arena-starred:'+userId : 'mocks-arena-starred';
+const safeExternalUrl = value => { try { const url=new URL(value); return ['https:','http:'].includes(url.protocol) ? url.href : null; } catch { return null; } };
 
 async function api(path, options = {}) {
   const response = await fetch(path, { credentials: 'include', ...options, headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers } });
@@ -346,7 +347,7 @@ function App() {
       <h3 className="review-question">{q.prompt}</h3>
       <div className="review-meta">{q.subject} <span>·</span> {q.unit} <span>·</span> {q.chapter}</div>
       <div className="review-answers"><div><small>YOUR ANSWER</small><p>{q.chosen === null ? 'Not answered' : q.options[q.chosen]}</p></div><div><small>CORRECT ANSWER</small><p>{q.options[q.answer]}</p></div></div>
-      <p className="explanation"><b>Why:</b> {q.explanation}</p>{q.source && <small className="review-source">{q.isPyq && 'PYQ · '}Source: {q.source}{q.year && <> · {q.year}</>}{q.sourceUrl && <> · <a href={q.sourceUrl} target="_blank" rel="noreferrer">Open source ↗</a></>}</small>}
+      <p className="explanation"><b>Why:</b> {q.explanation}</p>{q.source && <small className="review-source">{q.isPyq && 'PYQ · '}Source: {q.source}{q.year && <> · {q.year}</>}{safeExternalUrl(q.sourceUrl) && <> · <a href={safeExternalUrl(q.sourceUrl)} target="_blank" rel="noreferrer">Open source ↗</a></>}</small>}
     </article>) : <div className="empty-state">No questions in this filter.</div>;
   }
 
@@ -397,6 +398,6 @@ function MiniBlackboard() {
   function undo(){const data=history.current.pop();if(!data)return;const image=new Image();image.onload=()=>{const canvas=canvasRef.current;canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);canvas.getContext('2d').drawImage(image,0,0);};image.src=data;}
   return <div className="board-tools"><div className="board-toolbar"><div className="marker-colors">{[['#f4f0dc','Warm white'],['#a7d8ff','Blue'],['#f4a8ae','Rose'],['#f1d27a','Gold']].map(([value,label])=><button key={value} className={color===value?'selected':''} style={{'--marker-color':value}} aria-label={label} title={label} onClick={()=>setColor(value)} />)}</div><label className="marker-size">Marker <input type="range" min="2" max="13" value={width} onChange={e=>setWidth(Number(e.target.value))}/></label><button className="btn btn-quiet btn-small" onClick={undo}>Undo</button><button className="btn btn-quiet btn-small" onClick={clear}>Clear</button></div><div className="slate-frame"><div className="slate-surface"><canvas ref={canvasRef} width="960" height="560" onPointerDown={start} onPointerMove={draw} onPointerUp={finish} onPointerCancel={finish} aria-label="Draw on the mini blackboard" /></div></div><small className="board-caption">The board stays open over your mock. Clear it at any time.</small></div>;
 }
-function playlistEmbed(raw) { try { const u=new URL(raw); if(u.hostname.includes('youtube.com')||u.hostname.includes('youtu.be')){const id=u.searchParams.get('v')||(u.hostname.includes('youtu.be')?u.pathname.slice(1):''),list=u.searchParams.get('list');if(id)return 'https://www.youtube.com/embed/'+id+(list?'?list='+encodeURIComponent(list):'');if(list)return 'https://www.youtube.com/embed/videoseries?list='+encodeURIComponent(list);return raw.replace('music.youtube.com','www.youtube.com');} } catch {} return null; }
+function playlistEmbed(raw) { try { const u=new URL(raw),host=u.hostname.toLowerCase(); if(['youtube.com','www.youtube.com','music.youtube.com','m.youtube.com','youtu.be','www.youtu.be'].includes(host)){const short=host.endsWith('youtu.be'),id=u.searchParams.get('v')||(short?u.pathname.slice(1):''),list=u.searchParams.get('list');if(id)return 'https://www.youtube.com/embed/'+encodeURIComponent(id)+(list?'?list='+encodeURIComponent(list):'');if(list)return 'https://www.youtube.com/embed/videoseries?list='+encodeURIComponent(list);if(host==='music.youtube.com')return 'https://www.youtube.com'+u.pathname+u.search;} } catch {} return null; }
 
 export default App;
