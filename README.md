@@ -60,8 +60,14 @@ Register those same production callback URLs in each provider console. Apply the
 
 Email/password has no provider dashboard or third-party API key. MongoDB provides account storage and sessions. Email verification and password reset email are not implemented yet, so email/password accounts can sign in immediately after registration and there is no “forgot password” recovery flow today.
 
+## Admin roles and materials
+
+There are three staff roles. `SUPER_ADMIN_EMAILS` is the owner bootstrap list; set it to the owner's sign-in email in `.env` locally and in Vercel Environment Variables, then redeploy. Those accounts get `superadmin` access when MongoDB connects. Keep these emails out of `ADMIN_EMAILS`. Super Admins can inspect user mock history, daily plans, and starred questions, and assign existing users or pending email invites as Admins, Moderators, or Students. Pending role assignments apply when the invited email registers. There is no email invitation sender yet. Admins can add individual or batches of up to 100 questions and publish materials. Moderators can publish or remove study materials, but cannot manage questions or user accounts.
+
+PDF study materials are stored as MongoDB binary data with their subject and unit metadata, and appear in the matching subject's Chapter PYQs material list. Uploads are limited to 3 MB to fit Vercel's request body limits. Use batch question JSON in Admin Desk; paste an array with `subject`, `unit`, `chapter`, `prompt`, four `options`, `answer` (0–3 or A–D), and `explanation`. Duplicate prompts are skipped.
+
 ## Deploy to Vercel
 
-Push the repository to GitHub and import it into Vercel. Vercel builds the React client and runs the Express API through `api/[...path].js`.
+Push the repository to GitHub and import it into Vercel. Vercel builds the React client and routes `/api/*` requests through `api/index.js` to the Express application.
 
-Set `MONGODB_URI`, `SESSION_SECRET`, `APP_ORIGIN`, and `ADMIN_EMAILS` in Vercel Project Settings → Environment Variables. Add the Vercel deployment to MongoDB Atlas Network Access. OAuth is optional; configure the matching `*_CLIENT_ID`, `*_CLIENT_SECRET`, and `*_CALLBACK_URL` variables in both Vercel and each provider console.
+Set `MONGODB_URI`, `SESSION_SECRET`, `APP_ORIGIN`, `ADMIN_EMAILS`, and `SUPER_ADMIN_EMAILS` in Vercel Project Settings → Environment Variables. Add the owner's sign-in email to `SUPER_ADMIN_EMAILS`, then redeploy. Add the Vercel deployment to MongoDB Atlas Network Access. OAuth is optional; configure the matching `*_CLIENT_ID`, `*_CLIENT_SECRET`, and `*_CALLBACK_URL` variables in both Vercel and each provider console.

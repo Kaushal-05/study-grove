@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { User, Question, Material, Exam, StudyDay, QuestionStar } from './models.js';
+import { User, Question, Material, Exam, StudyDay, QuestionStar, RoleInvite } from './models.js';
 import { legacySampleFingerprints } from './legacySampleFingerprints.js';
 
 const app = express();
@@ -18,15 +18,17 @@ const mongoUri = process.env.MONGODB_URI;
 const origin = process.env.APP_ORIGIN || 'http://localhost:5173';
 if (process.env.NODE_ENV === 'production' && mongoUri && !process.env.SESSION_SECRET) throw new Error('Set SESSION_SECRET before starting Mocks Arena in production.');
 const admins = new Set((process.env.ADMIN_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
+const superAdmins = new Set((process.env.SUPER_ADMIN_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '4.2mb' }));
 let mongoConnection;
 async function connectMongo() {
   if (!mongoUri) throw new Error('MongoDB is not configured. Add MONGODB_URI to the deployment environment.');
   if (mongoose.connection.readyState === 1) return;
   mongoConnection ||= mongoose.connect(mongoUri).then(async () => {
     await Question.deleteMany({ fingerprint: { $in: legacySampleFingerprints } });
-    if (admins.size) await User.updateMany({ email: { $in: [...admins] } }, { $set: { role: 'admin' } });
+    if (admins.size) await User.updateMany({ email: { $in: [...admins], $nin: [...superAdmins] } }, { $set: { role: 'admin' } });
+    if (superAdmins.size) await User.updateMany({ email: { $in: [...superAdmins] } }, { $set: { role: 'superadmin' } });
   }).catch(error => { mongoConnection = undefined; throw error; });
   await mongoConnection;
 }
@@ -50,8 +52,20 @@ passport.deserializeUser(async (id, done) => { try { done(null, await User.findB
 
 const ready = (req, res, next) => mongoose.connection.readyState === 1 ? next() : res.status(503).json({ error: 'MongoDB is not connected. Add MONGODB_URI to .env and restart the server.' });
 const safeUser = user => ({ id: user.id, name: user.name, email: user.email || '', avatar: user.avatar || '', role: user.role });
-const isAdmin = (req, res, next) => req.isAuthenticated?.() && req.user?.role === 'admin' ? next() : res.status(403).json({ error: 'Admin access required.' });
+const hasRole = (...roles) => (req, res, next) => req.isAuthenticated?.() && roles.includes(req.user?.role) ? next() : res.status(403).json({ error: 'You do not have permission to perform this action.' });
+const isAdmin = hasRole('admin', 'superadmin');
+const canManageMaterials = hasRole('moderator', 'admin', 'superadmin');
+const isSuperAdmin = hasRole('superadmin');
 const requireUser = (req, res, next) => req.isAuthenticated?.() && req.user ? next() : res.status(401).json({ error: 'Sign in to sync your study progress.' });
+async function roleForEmail(email) {
+  if (superAdmins.has(email)) return 'superadmin';
+  if (admins.has(email)) return 'admin';
+  const invite = await RoleInvite.findOne({ email });
+  if (!invite) return 'student';
+  const { role } = invite;
+  await invite.deleteOne();
+  return role;
+}
 const isDateKey = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value + 'T00:00:00Z')) && new Date(value + 'T00:00:00Z').toISOString().slice(0,10) === value;
 const getStudyDay = (userId, dateKey) => StudyDay.findOneAndUpdate({ userId, dateKey }, { $setOnInsert: { targetQuestions: 20, targetMinutes: 60, questionsDone: 0, minutesDone: 0, tasks: [] } }, { upsert: true, new: true, setDefaultsOnInsert: true });
 function previousDateKey(dateKey) { const date = new Date(dateKey + 'T00:00:00Z'); date.setUTCDate(date.getUTCDate() - 1); return date.toISOString().slice(0, 10); }
@@ -72,7 +86,7 @@ async function oauthUser(provider, profile, done) {
     const email = profile.emailVerified ? (profile.emails?.[0]?.value || '').trim().toLowerCase() : '';
     let user = await User.findOne({ providers: { $elemMatch: { provider, providerId } } });
     if (!user && email) user = await User.findOne({ email });
-    if (!user) user = new User({ name: profile.displayName || profile.username || provider, email: email || undefined, avatar: profile.photos?.[0]?.value || '' });
+    if (!user) user = new User({ name: profile.displayName || profile.username || provider, email: email || undefined, avatar: profile.photos?.[0]?.value || '', role: await roleForEmail(email) });
     if (!user.providers.some(x => x.provider === provider && x.providerId === providerId)) user.providers.push({ provider, providerId });
     if (email && !user.email) user.email = email;
     if (user.email && admins.has(user.email)) user.role = 'admin';
@@ -94,7 +108,7 @@ app.post('/api/auth/register', ready, async (req, res, next) => {
     const body = z.object({ name: z.string().trim().min(2).max(60), email: z.string().trim().email().max(254), password: z.string().min(8).max(128) }).parse(req.body);
     const email = body.email.toLowerCase();
     if (await User.exists({ email })) return res.status(409).json({ error: 'An account with that email already exists.' });
-    const user = await User.create({ name: body.name, email, passwordHash: await bcrypt.hash(body.password, 12), role: admins.has(email) ? 'admin' : 'student' });
+    const user = await User.create({ name: body.name, email, passwordHash: await bcrypt.hash(body.password, 12), role: await roleForEmail(email) });
     req.login(user, error => error ? next(error) : res.status(201).json({ user: safeUser(user) }));
   } catch (error) { error.name === 'ZodError' ? res.status(400).json({ error: error.issues[0].message }) : next(error); }
 });
@@ -185,7 +199,16 @@ app.get('/api/community', ready, async (_req, res) => {
 app.get('/api/materials', ready, async (req, res) => {
   const filter = {};
   if (req.query.subject) filter.subject = req.query.subject;
-  res.json({ materials: await Material.find(filter).sort({ createdAt: -1 }).limit(100).lean() });
+  const materials = await Material.find(filter).sort({ createdAt: -1 }).limit(100).lean();
+  res.json({ materials: materials.map(item => ({ ...item, fileUrl: item.fileName ? `/api/materials/${item._id}/file` : undefined })) });
+});
+app.get('/api/materials/:id/file', ready, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'PDF not found.' });
+  const material = await Material.findById(req.params.id).select('+fileData fileName fileSize kind');
+  if (!material?.fileData || material.kind !== 'pdf') return res.status(404).json({ error: 'PDF not found.' });
+  const safeName = String(material.fileName || 'study-material.pdf').replace(/[\r\n"\\]/g, '_');
+  res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': `inline; filename="${safeName}"`, 'Content-Length': material.fileData.length, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=3600' });
+  res.send(material.fileData);
 });
 app.get('/api/exams/mine', ready, async (req, res) => {
   if (!req.isAuthenticated?.()) return res.status(401).json({ error:'Sign in to view account-linked sessions.' });
@@ -307,6 +330,47 @@ app.post('/api/exams/:id/submit', ready, async (req, res) => {
   res.json({ result });
 });
 
+app.get('/api/admin/users', ready, isSuperAdmin, async (req, res) => {
+  const filter = {};
+  if (req.query.q) {
+    const escaped = String(req.query.q).slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    filter.$or = [{ name: new RegExp(escaped, 'i') }, { email: new RegExp(escaped, 'i') }];
+  }
+  const users = await User.find(filter).sort({ createdAt: -1 }).limit(200).select('name email avatar role createdAt').lean();
+  res.json({ users, pending: await RoleInvite.find().sort({ createdAt: -1 }).limit(100).select('email role createdAt').lean() });
+});
+app.get('/api/admin/users/:id', ready, isSuperAdmin, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'User not found.' });
+  const user = await User.findById(req.params.id).select('name email avatar role createdAt providers').lean();
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+  const [exams, studyDays, stars] = await Promise.all([
+    Exam.find({ userId: user._id }).sort({ createdAt: -1 }).select('title result submittedAt createdAt').lean(),
+    StudyDay.find({ userId: user._id }).sort({ dateKey: -1 }).lean(),
+    QuestionStar.find({ userId: user._id }).sort({ createdAt: -1 }).populate({ path: 'questionId', select: 'subject unit chapter prompt' }).lean(),
+  ]);
+  res.json({ user: { ...safeUser({ ...user, id: String(user._id) }), createdAt: user.createdAt, providers: (user.providers || []).map(link => link.provider) }, exams, studyDays, starred: stars.filter(item => item.questionId).map(item => item.questionId) });
+});
+app.post('/api/admin/users/assign', ready, isSuperAdmin, async (req, res) => {
+  const parsed = z.object({ email: z.string().trim().email().max(254), role: z.enum(['student', 'moderator', 'admin']) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0].message });
+  const email = parsed.data.email.toLowerCase();
+  if (superAdmins.has(email)) return res.status(400).json({ error: 'Super Admin accounts are managed through SUPER_ADMIN_EMAILS.' });
+  const user = await User.findOne({ email });
+  if (user?.role === 'superadmin') return res.status(400).json({ error: 'A Super Admin role cannot be changed here.' });
+  if (user) {
+    user.role = parsed.data.role;
+    await user.save();
+    await RoleInvite.deleteOne({ email });
+    return res.json({ user: safeUser(user), pending: false });
+  }
+  const invite = await RoleInvite.findOneAndUpdate({ email }, { $set: { role: parsed.data.role, assignedBy: req.user._id } }, { upsert: true, new: true, setDefaultsOnInsert: true });
+  res.status(202).json({ invite: { email: invite.email, role: invite.role }, pending: true });
+});
+app.get('/api/admin/materials', ready, canManageMaterials, async (_req, res) => {
+  const materials = await Material.find().sort({ createdAt: -1 }).limit(300).lean();
+  res.json({ materials: materials.map(item => ({ ...item, fileUrl: item.fileName ? `/api/materials/${item._id}/file` : undefined })) });
+});
+
 app.get('/api/admin/questions', ready, isAdmin, async (_req, res) => res.json({ questions: await Question.find().sort({ updatedAt: -1 }).limit(500).lean() }));
 app.post('/api/admin/questions', ready, isAdmin, async (req, res) => {
   const schema = z.object({ subject:z.string().min(2),unit:z.string().min(2),chapter:z.string().min(2),prompt:z.string().min(10),options:z.array(z.string().min(1)).length(4),answer:z.number().int().min(0).max(3),explanation:z.string().min(5),difficulty:z.enum(['Medium','Hard','Expert']).default('Hard'),year:z.string().optional(),source:z.string().max(160).default('Mocks Arena original practice question'),sourceUrl:z.string().url().optional(),isPyq:z.boolean().default(false) });
@@ -315,11 +379,54 @@ app.post('/api/admin/questions', ready, isAdmin, async (req, res) => {
   try { res.status(201).json({ question: await Question.create({ ...p.data, fingerprint, createdBy:req.user._id }) }); }
   catch (e) { if (e.code === 11000) return res.status(409).json({ error:'A question with the same prompt already exists.' }); throw e; }
 });
+app.post('/api/admin/questions/bulk', ready, isAdmin, async (req, res) => {
+  const questionSchema = z.object({
+    subject: z.string().trim().min(2).max(80), unit: z.string().trim().min(2).max(100), chapter: z.string().trim().min(2).max(120),
+    prompt: z.string().trim().min(10).max(5000), options: z.array(z.string().trim().min(1).max(1000)).length(4),
+    answer: z.preprocess(value => typeof value === 'string' && /^[A-D]$/i.test(value) ? value.toUpperCase().charCodeAt(0) - 65 : value, z.number().int().min(0).max(3)),
+    explanation: z.string().trim().min(5).max(5000), difficulty: z.enum(['Medium', 'Hard', 'Expert']).default('Hard'), year: z.string().max(20).optional(),
+    source: z.string().trim().max(160).default('Mocks Arena original practice question'), sourceUrl: z.preprocess(value => value === '' ? undefined : value, z.string().url().optional()), isPyq: z.boolean().default(false),
+  });
+  const parsed = z.object({ questions: z.array(questionSchema).min(1).max(100) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0].message });
+  const seen = new Set();
+  const entries = [];
+  for (const question of parsed.data.questions) {
+    const fingerprint = createHash('sha256').update(question.prompt.trim().toLowerCase()).digest('hex');
+    if (seen.has(fingerprint)) continue;
+    seen.add(fingerprint);
+    entries.push({ ...question, fingerprint, createdBy: req.user._id });
+  }
+  const operations = entries.map(question => ({ updateOne: { filter: { fingerprint: question.fingerprint }, update: { $setOnInsert: question }, upsert: true } }));
+  const result = await Question.bulkWrite(operations, { ordered: false });
+  const ids = Object.values(result.upsertedIds || {}).map(item => item._id || item);
+  const questions = ids.length ? await Question.find({ _id: { $in: ids } }).lean() : [];
+  res.status(201).json({ added: result.upsertedCount, skipped: parsed.data.questions.length - result.upsertedCount, questions });
+});
 app.delete('/api/admin/questions/:id', ready, isAdmin, async (req, res) => { await Question.findByIdAndDelete(req.params.id); res.json({ ok:true }); });
-app.post('/api/admin/materials', ready, isAdmin, async (req, res) => {
-  const p = z.object({ title:z.string().min(3),description:z.string().max(1000).optional(),subject:z.string().optional(),unit:z.string().optional(),kind:z.enum(['notes','video','link','pdf']).default('notes'),url:z.string().url() }).safeParse(req.body);
+app.delete('/api/admin/materials/:id', ready, canManageMaterials, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'Material not found.' });
+  await Material.findByIdAndDelete(req.params.id);
+  res.json({ ok: true });
+});
+app.post('/api/admin/materials', ready, canManageMaterials, async (req, res) => {
+  const p = z.object({ title:z.string().trim().min(3).max(160),description:z.string().max(1000).optional(),subject:z.string().trim().min(2).max(80),unit:z.string().max(100).optional(),kind:z.enum(['notes','video','link','pdf']).default('notes'),url:z.preprocess(value => value === '' ? undefined : value, z.string().url().optional()),fileName:z.string().max(255).optional(),fileBase64:z.string().max(4_200_000).optional() }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error:p.error.issues[0].message });
-  res.status(201).json({ material:await Material.create({ ...p.data,createdBy:req.user._id }) });
+  let fileData, fileName, fileSize;
+  if (p.data.kind === 'pdf') {
+    if (!p.data.fileBase64 || !p.data.fileName?.toLowerCase().endsWith('.pdf')) return res.status(400).json({ error: 'Choose a PDF file to upload.' });
+    fileData = Buffer.from(p.data.fileBase64, 'base64');
+    if (!fileData.length || fileData.length > 3 * 1024 * 1024) return res.status(413).json({ error: 'PDFs must be 3 MB or smaller.' });
+    if (fileData.toString('base64') !== p.data.fileBase64) return res.status(400).json({ error: 'The PDF upload data is malformed.' });
+    if (fileData.subarray(0, 5).toString() !== '%PDF-') return res.status(400).json({ error: 'The selected file is not a valid PDF.' });
+    fileName = path.basename(p.data.fileName).replace(/[\r\n"\\]/g, '_');
+    fileSize = fileData.length;
+  } else if (!p.data.url) return res.status(400).json({ error: 'Add a resource URL.' });
+  const material = await Material.create({ ...p.data, url: p.data.kind === 'pdf' ? undefined : p.data.url, fileData, fileName, fileSize, createdBy:req.user._id });
+  const response = material.toObject();
+  delete response.fileData;
+  if (fileName) response.fileUrl = `/api/materials/${material.id}/file`;
+  res.status(201).json({ material: response });
 });
 
 const dirname = path.dirname(fileURLToPath(import.meta.url));

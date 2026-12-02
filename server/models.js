@@ -5,7 +5,7 @@ const UserSchema = new mongoose.Schema({
   email: { type: String, trim: true, lowercase: true, sparse: true, unique: true },
   passwordHash: String,
   avatar: String,
-  role: { type: String, enum: ['student', 'admin'], default: 'student' },
+  role: { type: String, enum: ['student', 'moderator', 'admin', 'superadmin'], default: 'student' },
   providers: [{ provider: String, providerId: String }],
 }, { timestamps: true });
 
@@ -33,7 +33,16 @@ const MaterialSchema = new mongoose.Schema({
   unit: String,
   kind: { type: String, enum: ['notes', 'video', 'link', 'pdf'], default: 'notes' },
   url: String,
+  fileName: String,
+  fileSize: Number,
+  fileData: { type: Buffer, select: false },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+}, { timestamps: true });
+
+const RoleInviteSchema = new mongoose.Schema({
+  email: { type: String, required: true, lowercase: true, trim: true, unique: true },
+  role: { type: String, enum: ['student', 'moderator', 'admin'], required: true },
+  assignedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
 }, { timestamps: true });
 
 const ExamSchema = new mongoose.Schema({
@@ -65,6 +74,7 @@ QuestionStarSchema.index({ userId: 1, questionId: 1 }, { unique: true });
 export const User = mongoose.models.User || mongoose.model('User', UserSchema);
 export const Question = mongoose.models.Question || mongoose.model('Question', QuestionSchema);
 export const Material = mongoose.models.Material || mongoose.model('Material', MaterialSchema);
+export const RoleInvite = mongoose.models.RoleInvite || mongoose.model('RoleInvite', RoleInviteSchema);
 export const Exam = mongoose.models.Exam || mongoose.model('Exam', ExamSchema);
 export const StudyDay = mongoose.models.StudyDay || mongoose.model('StudyDay', StudyDaySchema);
 export const QuestionStar = mongoose.models.QuestionStar || mongoose.model('QuestionStar', QuestionStarSchema);
