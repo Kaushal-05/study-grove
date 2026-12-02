@@ -66,7 +66,10 @@ async function getStreak(userId, dateKey) {
 async function oauthUser(provider, profile, done) {
   try {
     const providerId = String(profile.id);
-    const email = (profile.emails?.[0]?.value || '').toLowerCase();
+    // Only use provider-verified email addresses for account matching. Reddit
+    // does not return an email for the identity scope, so it always gets its
+    // own provider-linked account unless the provider ID already exists.
+    const email = profile.emailVerified ? (profile.emails?.[0]?.value || '').trim().toLowerCase() : '';
     let user = await User.findOne({ providers: { $elemMatch: { provider, providerId } } });
     if (!user && email) user = await User.findOne({ email });
     if (!user) user = new User({ name: profile.displayName || profile.username || provider, email: email || undefined, avatar: profile.photos?.[0]?.value || '' });
@@ -79,9 +82,9 @@ async function oauthUser(provider, profile, done) {
 }
 
 const oauthConfigured = {
-  google: Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET),
-  discord: Boolean(process.env.DISCORD_CLIENT_ID && process.env.DISCORD_CLIENT_SECRET),
-  reddit: Boolean(process.env.REDDIT_CLIENT_ID && process.env.REDDIT_CLIENT_SECRET),
+  google: Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET && process.env.GOOGLE_CALLBACK_URL),
+  discord: Boolean(process.env.DISCORD_CLIENT_ID && process.env.DISCORD_CLIENT_SECRET && process.env.DISCORD_CALLBACK_URL),
+  reddit: Boolean(process.env.REDDIT_CLIENT_ID && process.env.REDDIT_CLIENT_SECRET && process.env.REDDIT_CALLBACK_URL),
 };
 
 app.get('/api/health', (_req, res) => res.json({ ok: true, database: mongoose.connection.readyState === 1 ? 'connected' : 'offline', oauth: oauthConfigured }));
@@ -133,10 +136,11 @@ for (const provider of Object.keys(providers)) {
   });
   app.get('/api/auth/' + provider + '/callback', async (req, res, next) => {
     try {
-      if (req.query.error) return res.redirect(origin + '/?auth=cancelled');
+      if (req.query.error) return res.redirect(origin + '/?auth=error&provider=' + encodeURIComponent(provider));
       const expected = req.session.oauthStates?.[provider];
       delete req.session.oauthStates?.[provider];
       if (!expected || req.query.state !== expected || typeof req.query.code !== 'string') return res.status(400).send('OAuth state validation failed. Please try signing in again.');
+      if (provider === 'discord' && req.query.iss !== 'https://discord.com') return res.status(400).send('OAuth issuer validation failed. Please try signing in again.');
       const config = oauthCredentials(provider), form = new URLSearchParams({ grant_type:'authorization_code', code:req.query.code, redirect_uri:config.callback });
       if (provider !== 'reddit') { form.set('client_id',config.id); form.set('client_secret',config.secret); }
       const tokenResponse = await fetch(providers[provider].token, { method:'POST', headers:{ 'Content-Type':'application/x-www-form-urlencoded', ...(provider === 'reddit' ? { Authorization:'Basic '+Buffer.from(config.id+':'+config.secret).toString('base64'), 'User-Agent':'MocksArena/1.0' } : {}) }, body:form });
@@ -146,13 +150,16 @@ for (const provider of Object.keys(providers)) {
       const raw = await profileResponse.json();
       if (!profileResponse.ok) throw new Error('Could not read your '+provider+' account profile.');
       const profile = provider === 'google'
-        ? { id:raw.sub, displayName:raw.name, emails:raw.email?[{value:raw.email}]:[], photos:raw.picture?[{value:raw.picture}]:[] }
+        ? { id:raw.sub, displayName:raw.name, emailVerified:raw.email_verified === true, emails:raw.email?[{value:raw.email}]:[], photos:raw.picture?[{value:raw.picture}]:[] }
         : provider === 'discord'
-          ? { id:raw.id, displayName:raw.global_name||raw.username, emails:raw.email?[{value:raw.email}]:[], photos:raw.avatar?[{value:'https://cdn.discordapp.com/avatars/'+raw.id+'/'+raw.avatar+'.png'}]:[] }
-          : { id:raw.id, username:raw.name, displayName:raw.name, emails:[], photos:[] };
+          ? { id:raw.id, displayName:raw.global_name||raw.username, emailVerified:raw.verified === true, emails:raw.email?[{value:raw.email}]:[], photos:raw.avatar?[{value:'https://cdn.discordapp.com/avatars/'+raw.id+'/'+raw.avatar+'.png'}]:[] }
+          : { id:raw.id, username:raw.name, displayName:raw.name, emailVerified:false, emails:[], photos:[] };
       const user = await new Promise((resolve, reject) => oauthUser(provider, profile, (error, value) => error ? reject(error) : resolve(value)));
       req.login(user, error => error ? next(error) : res.redirect(origin + '/?auth=success'));
-    } catch (error) { next(error); }
+    } catch (error) {
+      console.error(provider + ' OAuth failed:', error.message);
+      res.redirect(origin + '/?auth=error&provider=' + encodeURIComponent(provider));
+    }
   });
 }
 

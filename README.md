@@ -18,7 +18,47 @@ Mocks Arena does not scrape or republish CUETMOCK or AfterBoards question text w
 
 ## Authentication
 
-Email and password accounts are available. Google, Discord, and Reddit OAuth can be enabled with the provider credentials in `.env.example`; register each callback URL exactly as shown there. Do not commit `.env` or provider secrets.
+Authentication runs in the Express API and stores users and sessions in MongoDB. Email/password sign-up and sign-in need `MONGODB_URI` and `SESSION_SECRET`; passwords are hashed before storage. Google, Discord, and Reddit are optional OAuth providers. Their secrets belong only in `.env` locally and Vercel Environment Variables in production. Never put secrets in React/Vite variables or commit `.env`.
+
+### Local setup
+
+1. Copy `.env.example` to `.env` and set `MONGODB_URI` and `SESSION_SECRET`.
+2. Start both the API and React app with `npm run dev`.
+3. Use these exact local callback URLs when creating provider apps:
+   - Google: `http://localhost:4000/api/auth/google/callback`
+   - Discord: `http://localhost:4000/api/auth/discord/callback`
+   - Reddit: `http://localhost:4000/api/auth/reddit/callback`
+4. Put each provider's client ID and secret in the matching `*_CLIENT_ID` and `*_CLIENT_SECRET` entries in `.env`. The callback URL in `.env` must exactly match the URL registered with that provider.
+
+### Google
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), create or select a project, configure the OAuth consent screen (Google Auth Platform), and create an OAuth client with application type **Web application**.
+2. Add the callback URL above under **Authorized redirect URIs**. Add the production callback too when enabling the live site.
+3. Copy the client ID and client secret into `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. If the consent screen is in Testing, add the accounts you will use as test users.
+
+### Discord
+
+1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications).
+2. Open **OAuth2**, add the exact callback URL to **Redirects**, then copy the client ID and reset/copy the client secret into `DISCORD_CLIENT_ID` and `DISCORD_CLIENT_SECRET`.
+3. The app requests `identify` and `email` only; it does not need a bot or server installation.
+
+### Reddit
+
+1. Sign in to Reddit and open [App preferences](https://www.reddit.com/prefs/apps). Create an OAuth app of type **web app** and set its redirect URI to the exact callback URL.
+2. Use the app's ID as `REDDIT_CLIENT_ID` (the short value shown under the app name) and its secret as `REDDIT_CLIENT_SECRET`.
+3. Reddit sign-in requests only the `identity` scope. Reddit does not provide an email through this flow, so a Reddit account is linked by its Reddit identity and does not automatically merge with an email account.
+
+### Vercel production setup
+
+In Vercel, open the Mocks Arena project → **Settings → Environment Variables**. Add the MongoDB URI, a long random `SESSION_SECRET`, and `APP_ORIGIN` set to the public site origin (for the current deployment: `https://study-grove-ten.vercel.app`). Add the three OAuth client IDs and secrets, and set each callback variable to its matching production callback:
+
+- `GOOGLE_CALLBACK_URL=https://study-grove-ten.vercel.app/api/auth/google/callback`
+- `DISCORD_CALLBACK_URL=https://study-grove-ten.vercel.app/api/auth/discord/callback`
+- `REDDIT_CALLBACK_URL=https://study-grove-ten.vercel.app/api/auth/reddit/callback`
+
+Register those same production callback URLs in each provider console. Apply the variables to Production (and Preview if desired), save, then redeploy so the serverless API receives them. Check `https://study-grove-ten.vercel.app/api/health`; each configured provider should show `true` and the database should show `connected`.
+
+Email/password has no provider dashboard or third-party API key. MongoDB provides account storage and sessions. Email verification and password reset email are not implemented yet, so email/password accounts can sign in immediately after registration and there is no “forgot password” recovery flow today.
 
 ## Deploy to Vercel
 

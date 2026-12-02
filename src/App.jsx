@@ -69,6 +69,23 @@ function App() {
   const finishRef = useRef(null);
   const notice = message => { setToast(message); window.clearTimeout(notice.timer); notice.timer = window.setTimeout(() => setToast(''), 2600); };
 
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const authResult = params.get('auth');
+    if (authResult === 'success') notice('You’re signed in to Mocks Arena.');
+    if (authResult === 'error') {
+      const provider = params.get('provider');
+      setAuthError('Sign-in with ' + (provider ? provider[0].toUpperCase() + provider.slice(1) : 'that provider') + ' did not complete. Check the OAuth setup and try again.');
+      setAuthOpen(true);
+    }
+    if (authResult) {
+      params.delete('auth');
+      params.delete('provider');
+      const query = params.toString();
+      window.history.replaceState({}, '', window.location.pathname + (query ? '?' + query : '') + window.location.hash);
+    }
+  }, []);
+
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('mocks-arena-theme', theme); }, [theme]);
   useEffect(() => { if (window.innerWidth < 760) { setGamePosition({ x: 10, y: 78 }); setMusicPosition({ x: 10, y: 238 }); setBlackboardPosition({ x:10, y:398 }); } else setBlackboardPosition({x:Math.max(12,window.innerWidth-530),y:145}); }, []);
   useEffect(() => {
