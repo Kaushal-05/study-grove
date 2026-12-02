@@ -45,7 +45,26 @@ const ExamSchema = new mongoose.Schema({
   result: mongoose.Schema.Types.Mixed,
 }, { timestamps: true });
 
+const StudyDaySchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  dateKey: { type: String, required: true },
+  targetQuestions: { type: Number, min: 1, max: 500, default: 20 },
+  targetMinutes: { type: Number, min: 5, max: 1440, default: 60 },
+  questionsDone: { type: Number, min: 0, default: 0 },
+  minutesDone: { type: Number, min: 0, default: 0 },
+  tasks: [{ taskId: String, text: { type: String, trim: true }, done: { type: Boolean, default: false }, createdAt: { type: Date, default: Date.now }, completedAt: Date }],
+}, { timestamps: true });
+StudyDaySchema.index({ userId: 1, dateKey: 1 }, { unique: true });
+
+const QuestionStarSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  questionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Question', required: true },
+}, { timestamps: true });
+QuestionStarSchema.index({ userId: 1, questionId: 1 }, { unique: true });
+
 export const User = mongoose.models.User || mongoose.model('User', UserSchema);
 export const Question = mongoose.models.Question || mongoose.model('Question', QuestionSchema);
 export const Material = mongoose.models.Material || mongoose.model('Material', MaterialSchema);
 export const Exam = mongoose.models.Exam || mongoose.model('Exam', ExamSchema);
+export const StudyDay = mongoose.models.StudyDay || mongoose.model('StudyDay', StudyDaySchema);
+export const QuestionStar = mongoose.models.QuestionStar || mongoose.model('QuestionStar', QuestionStarSchema);

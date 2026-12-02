@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { User, Question, Material, Exam } from './models.js';
+import { User, Question, Material, Exam, StudyDay, QuestionStar } from './models.js';
 import { legacySampleFingerprints } from './legacySampleFingerprints.js';
 
 const app = express();
@@ -51,6 +51,17 @@ passport.deserializeUser(async (id, done) => { try { done(null, await User.findB
 const ready = (req, res, next) => mongoose.connection.readyState === 1 ? next() : res.status(503).json({ error: 'MongoDB is not connected. Add MONGODB_URI to .env and restart the server.' });
 const safeUser = user => ({ id: user.id, name: user.name, email: user.email || '', avatar: user.avatar || '', role: user.role });
 const isAdmin = (req, res, next) => req.isAuthenticated?.() && req.user?.role === 'admin' ? next() : res.status(403).json({ error: 'Admin access required.' });
+const requireUser = (req, res, next) => req.isAuthenticated?.() && req.user ? next() : res.status(401).json({ error: 'Sign in to sync your study progress.' });
+const isDateKey = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value + 'T00:00:00Z')) && new Date(value + 'T00:00:00Z').toISOString().slice(0,10) === value;
+const getStudyDay = (userId, dateKey) => StudyDay.findOneAndUpdate({ userId, dateKey }, { $setOnInsert: { targetQuestions: 20, targetMinutes: 60, questionsDone: 0, minutesDone: 0, tasks: [] } }, { upsert: true, new: true, setDefaultsOnInsert: true });
+function previousDateKey(dateKey) { const date = new Date(dateKey + 'T00:00:00Z'); date.setUTCDate(date.getUTCDate() - 1); return date.toISOString().slice(0, 10); }
+async function getStreak(userId, dateKey) {
+  const days = await StudyDay.find({ userId, dateKey:{ $lte:dateKey }, $or: [{ questionsDone: { $gt: 0 } }, { minutesDone: { $gt: 0 } }, { tasks: { $elemMatch: { done: true } } }] }).sort({ dateKey: -1 }).limit(500).select('dateKey').lean();
+  const active = new Set(days.map(day => day.dateKey));
+  let cursor = active.has(dateKey) ? dateKey : previousDateKey(dateKey), streak = 0;
+  while (active.has(cursor) && streak < 500) { streak++; cursor = previousDateKey(cursor); }
+  return streak;
+}
 
 async function oauthUser(provider, profile, done) {
   try {
@@ -175,6 +186,83 @@ app.get('/api/exams/mine', ready, async (req, res) => {
   res.json({ reports:sessions.map(session => ({ ...session.result, date:session.submittedAt?.getTime?.() || Date.now() })) });
 });
 
+app.get('/api/study/today', ready, requireUser, async (req, res) => {
+  const dateKey = req.query.dateKey;
+  if (!isDateKey(dateKey)) return res.status(400).json({ error: 'Send today as a YYYY-MM-DD date.' });
+  const day = await getStudyDay(req.user._id, dateKey);
+  res.json({ day, streak: await getStreak(req.user._id, dateKey) });
+});
+app.put('/api/study/today', ready, requireUser, async (req, res) => {
+  const parsed = z.object({ dateKey:z.string().regex(/^\d{4}-\d{2}-\d{2}$/), targetQuestions:z.number().int().min(1).max(500), targetMinutes:z.number().int().min(5).max(1440) }).safeParse(req.body);
+  if (!parsed.success || !isDateKey(parsed.data?.dateKey)) return res.status(400).json({ error: parsed.success ? 'Invalid study date.' : parsed.error.issues[0].message });
+  const { dateKey, targetQuestions, targetMinutes } = parsed.data;
+  const day = await StudyDay.findOneAndUpdate({ userId:req.user._id, dateKey }, { $set:{ targetQuestions, targetMinutes }, $setOnInsert:{ questionsDone:0, minutesDone:0, tasks:[] } }, { upsert:true, new:true, setDefaultsOnInsert:true });
+  res.json({ day, streak:await getStreak(req.user._id, dateKey) });
+});
+app.post('/api/study/tasks', ready, requireUser, async (req, res) => {
+  const parsed = z.object({ dateKey:z.string().regex(/^\d{4}-\d{2}-\d{2}$/), text:z.string().trim().min(2).max(120) }).safeParse(req.body);
+  if (!parsed.success || !isDateKey(parsed.data?.dateKey)) return res.status(400).json({ error: parsed.success ? 'Invalid study date.' : parsed.error.issues[0].message });
+  const day = await getStudyDay(req.user._id, parsed.data.dateKey);
+  day.tasks.push({ taskId:randomBytes(12).toString('hex'), text:parsed.data.text });
+  await day.save();
+  res.status(201).json({ day, streak:await getStreak(req.user._id, parsed.data.dateKey) });
+});
+app.post('/api/study/focus', ready, requireUser, async (req, res) => {
+  const parsed = z.object({ dateKey:z.string().regex(/^\d{4}-\d{2}-\d{2}$/), minutes:z.number().int().min(1).max(180) }).safeParse(req.body);
+  if (!parsed.success || !isDateKey(parsed.data?.dateKey)) return res.status(400).json({ error: parsed.success ? 'Invalid study date.' : parsed.error.issues[0].message });
+  const { dateKey, minutes }=parsed.data;
+  const day=await StudyDay.findOneAndUpdate({ userId:req.user._id,dateKey },{ $inc:{minutesDone:minutes},$setOnInsert:{targetQuestions:20,targetMinutes:60,questionsDone:0,tasks:[]} },{upsert:true,new:true,setDefaultsOnInsert:true});
+  res.json({day,streak:await getStreak(req.user._id,dateKey)});
+});
+app.patch('/api/study/tasks/:taskId', ready, requireUser, async (req, res) => {
+  const parsed = z.object({ dateKey:z.string().regex(/^\d{4}-\d{2}-\d{2}$/), done:z.boolean() }).safeParse(req.body);
+  if (!parsed.success || !isDateKey(parsed.data?.dateKey)) return res.status(400).json({ error: parsed.success ? 'Invalid study date.' : parsed.error.issues[0].message });
+  const { dateKey, done } = parsed.data;
+  const update = await StudyDay.updateOne({ userId:req.user._id, dateKey, 'tasks.taskId':req.params.taskId }, { $set:{ 'tasks.$.done':done, 'tasks.$.completedAt':done ? new Date() : null } });
+  if (!update.matchedCount) return res.status(404).json({ error:'That task is no longer on today’s plan.' });
+  const day = await StudyDay.findOne({ userId:req.user._id, dateKey });
+  res.json({ day, streak:await getStreak(req.user._id, dateKey) });
+});
+
+app.get('/api/questions/starred', ready, requireUser, async (req, res) => {
+  const stars = await QuestionStar.find({ userId:req.user._id }).sort({ createdAt:-1 }).populate({ path:'questionId', select:'subject unit chapter prompt options difficulty year source sourceUrl isPyq' }).lean();
+  res.json({ questions:stars.filter(x=>x.questionId).map(x=>({ ...x.questionId, id:String(x.questionId._id), starredAt:x.createdAt })) });
+});
+app.post('/api/questions/:id/star', ready, requireUser, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id) || !await Question.exists({ _id:req.params.id })) return res.status(404).json({ error:'Question not found.' });
+  await QuestionStar.updateOne({ userId:req.user._id, questionId:req.params.id }, { $setOnInsert:{ userId:req.user._id, questionId:req.params.id } }, { upsert:true });
+  res.status(201).json({ starred:true });
+});
+app.delete('/api/questions/:id/star', ready, requireUser, async (req, res) => {
+  await QuestionStar.deleteOne({ userId:req.user._id, questionId:req.params.id });
+  res.json({ starred:false });
+});
+
+app.post('/api/exams/revision', ready, async (req, res) => {
+  const parsed = z.object({ mode:z.enum(['mistakes','starred']), questionIds:z.array(z.string()).max(10000).optional() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error:parsed.error.issues[0].message });
+  const { mode } = parsed.data;
+  let questionIds = [];
+  if (mode === 'mistakes' && req.isAuthenticated?.()) {
+    const rows = await Exam.aggregate([
+      { $match:{ userId:req.user._id, submittedAt:{ $ne:null } } },
+      { $unwind:'$result.review' },
+      { $match:{ 'result.review.status':{ $in:['wrong','skipped'] }, 'result.review.questionId':{ $type:'string' } } },
+      { $group:{ _id:'$result.review.questionId' } },
+    ]);
+    questionIds = rows.map(row=>row._id);
+  } else if (mode === 'starred' && req.isAuthenticated?.()) {
+    questionIds = (await QuestionStar.find({ userId:req.user._id }).distinct('questionId')).map(String);
+  }
+  questionIds = [...new Set([...questionIds,...(parsed.data.questionIds || [])])];
+  if (!questionIds.length) return res.status(404).json({ error:mode==='mistakes'?'No wrong or skipped questions are saved yet.':'You have no starred questions yet.' });
+  const questions = await Question.find({ _id:{ $in:questionIds } }).lean();
+  if (!questions.length) return res.status(404).json({ error:'Those questions are no longer available in the bank.' });
+  const title = mode==='mistakes' ? 'Mistakes-only revision' : 'Starred questions revision';
+  const exam = await Exam.create({ userId:req.user?._id, title, questionKeys:questions.map(q=>String(q._id)), answers:{} });
+  res.status(201).json({ examId:exam.id, title, durationMinutes:Math.max(10,Math.round(questions.length*1.2)), questions:questions.map(q=>({ id:String(q._id),subject:q.subject,unit:q.unit,chapter:q.chapter,prompt:q.prompt,options:q.options,difficulty:q.difficulty,year:q.year,source:q.source,sourceUrl:q.sourceUrl,isPyq:q.isPyq })) });
+});
+
 app.post('/api/exams/build', ready, async (req, res) => {
   const schema = z.object({ subjects: z.array(z.string().min(1)).min(1).max(8), units: z.array(z.string()).default([]), count: z.number().int().min(5).max(100).default(50), durationMinutes: z.number().int().min(10).max(180).default(60) });
   const parsed = schema.safeParse(req.body);
@@ -205,6 +293,10 @@ app.post('/api/exams/:id/submit', ready, async (req, res) => {
   for (const item of review) { const row = subjects[item.subject] ||= { correct: 0, wrong: 0, skipped: 0 }; row[item.status]++; }
   const result = { title: exam.title, total: review.length, correct, wrong, skipped, attempted, accuracy: attempted ? Math.round(correct / attempted * 100) : 0, score: correct * 5 - wrong, maxScore: review.length * 5, subjects, review };
   exam.answers = answers; exam.result = result; exam.submittedAt = new Date(); await exam.save();
+  if (exam.userId && req.user?._id && String(exam.userId) === String(req.user._id) && isDateKey(req.body.studyDateKey)) {
+    const minutes = Math.max(0, Math.min(180, Math.floor((Number(req.body.elapsedSeconds) || 0) / 60)));
+    await StudyDay.findOneAndUpdate({ userId:exam.userId, dateKey:req.body.studyDateKey }, { $inc:{ questionsDone:attempted, minutesDone:minutes }, $setOnInsert:{ targetQuestions:20, targetMinutes:60, tasks:[] } }, { upsert:true, new:true, setDefaultsOnInsert:true });
+  }
   res.json({ result });
 });
 
