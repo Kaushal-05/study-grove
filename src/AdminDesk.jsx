@@ -43,7 +43,14 @@ async function parseQuestionFile(file) {
     options ||= ['A', 'B', 'C', 'D'].map(letter => row[`option${letter}`] ?? row[`Option ${letter}`] ?? row[`option_${letter.toLowerCase()}`]);
     const rawAnswer = row.answer ?? row.correctAnswer;
     const answer = typeof rawAnswer === 'string' && /^[A-D]$/i.test(rawAnswer.trim()) ? rawAnswer.trim().toUpperCase().charCodeAt(0) - 65 : Number(rawAnswer);
-    return { ...row, options, answer, isPyq: typeof row.isPyq === 'boolean' ? row.isPyq : ['true','yes','1'].includes(String(row.isPyq || '').toLowerCase()) };
+    return {
+      ...row,
+      prompt: row.prompt ?? row.q ?? row.question,
+      unit: row.unit ?? row.subject,
+      options,
+      answer,
+      isPyq: typeof row.isPyq === 'boolean' ? row.isPyq : ['true','yes','1'].includes(String(row.isPyq || '').toLowerCase()),
+    };
   });
 }
 
