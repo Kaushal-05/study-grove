@@ -6,6 +6,8 @@ import passport from 'passport';
 import bcrypt from 'bcryptjs';
 import mongoose from 'mongoose';
 import { z } from 'zod';
+import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +21,11 @@ const origin = process.env.APP_ORIGIN || 'http://localhost:5173';
 if (process.env.NODE_ENV === 'production' && mongoUri && !process.env.SESSION_SECRET) throw new Error('Set SESSION_SECRET before starting Mocks Arena in production.');
 const admins = new Set((process.env.ADMIN_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
 const superAdmins = new Set((process.env.SUPER_ADMIN_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
+const r2Bucket = process.env.R2_BUCKET_NAME;
+const r2Client = process.env.R2_ACCOUNT_ID && process.env.R2_ACCESS_KEY_ID && process.env.R2_SECRET_ACCESS_KEY
+  ? new S3Client({ region: 'auto', endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`, credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY } })
+  : null;
+const r2Ready = () => Boolean(r2Client && r2Bucket);
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '4.2mb' }));
 let mongoConnection;
@@ -204,8 +211,14 @@ app.get('/api/materials', ready, async (req, res) => {
 });
 app.get('/api/materials/:id/file', ready, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'PDF not found.' });
-  const material = await Material.findById(req.params.id).select('+fileData fileName fileSize kind');
-  if (!material?.fileData || material.kind !== 'pdf') return res.status(404).json({ error: 'PDF not found.' });
+  const material = await Material.findById(req.params.id).select('+fileData fileName fileSize kind storageKey');
+  if (!material || material.kind !== 'pdf') return res.status(404).json({ error: 'PDF not found.' });
+  if (material.storageKey) {
+    if (!r2Ready()) return res.status(503).json({ error: 'PDF storage is not configured.' });
+    const command = new GetObjectCommand({ Bucket: r2Bucket, Key: material.storageKey, ResponseContentType: 'application/pdf', ResponseContentDisposition: `inline; filename="${String(material.fileName || 'study-material.pdf').replace(/[\r\n"\\]/g, '_')}"` });
+    return res.redirect(302, await getSignedUrl(r2Client, command, { expiresIn: 300 }));
+  }
+  if (!material.fileData) return res.status(404).json({ error: 'PDF not found.' });
   const safeName = String(material.fileName || 'study-material.pdf').replace(/[\r\n"\\]/g, '_');
   res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': `inline; filename="${safeName}"`, 'Content-Length': material.fileData.length, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=3600' });
   res.send(material.fileData);
@@ -371,6 +384,17 @@ app.get('/api/admin/materials', ready, canManageMaterials, async (_req, res) => 
   res.json({ materials: materials.map(item => ({ ...item, fileUrl: item.fileName ? `/api/materials/${item._id}/file` : undefined })) });
 });
 
+app.post('/api/admin/materials/upload-url', ready, canManageMaterials, async (req, res) => {
+  if (!r2Ready()) return res.status(503).json({ error: 'Cloudflare R2 is not configured. Add the R2 environment variables and redeploy.' });
+  const parsed = z.object({ fileName: z.string().trim().min(1).max(255), fileSize: z.number().int().positive().max(300 * 1024 * 1024), contentType: z.literal('application/pdf') }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0].message });
+  if (!parsed.data.fileName.toLowerCase().endsWith('.pdf')) return res.status(400).json({ error: 'Choose a PDF file.' });
+  const key = `materials/${randomBytes(24).toString('hex')}.pdf`;
+  const command = new PutObjectCommand({ Bucket: r2Bucket, Key: key, ContentType: 'application/pdf', ContentLength: parsed.data.fileSize });
+  const uploadUrl = await getSignedUrl(r2Client, command, { expiresIn: 600 });
+  res.json({ uploadUrl, storageKey: key, expiresIn: 600 });
+});
+
 app.get('/api/admin/questions', ready, isAdmin, async (_req, res) => res.json({ questions: await Question.find().sort({ updatedAt: -1 }).limit(500).lean() }));
 app.post('/api/admin/questions', ready, isAdmin, async (req, res) => {
   const schema = z.object({ subject:z.string().min(2),unit:z.string().min(2),chapter:z.string().min(2),prompt:z.string().min(10),options:z.array(z.string().min(1)).length(4),answer:z.number().int().min(0).max(3),explanation:z.string().min(5),difficulty:z.enum(['Medium','Hard','Expert']).default('Hard'),year:z.string().optional(),source:z.string().max(160).default('Mocks Arena original practice question'),sourceUrl:z.string().url().optional(),isPyq:z.boolean().default(false) });
@@ -406,23 +430,31 @@ app.post('/api/admin/questions/bulk', ready, isAdmin, async (req, res) => {
 app.delete('/api/admin/questions/:id', ready, isAdmin, async (req, res) => { await Question.findByIdAndDelete(req.params.id); res.json({ ok:true }); });
 app.delete('/api/admin/materials/:id', ready, canManageMaterials, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'Material not found.' });
-  await Material.findByIdAndDelete(req.params.id);
+  const material = await Material.findByIdAndDelete(req.params.id).select('storageKey');
+  if (material?.storageKey && r2Ready()) await r2Client.send(new DeleteObjectCommand({ Bucket: r2Bucket, Key: material.storageKey }));
   res.json({ ok: true });
 });
 app.post('/api/admin/materials', ready, canManageMaterials, async (req, res) => {
-  const p = z.object({ title:z.string().trim().min(3).max(160),description:z.string().max(1000).optional(),subject:z.string().trim().min(2).max(80),unit:z.string().max(100).optional(),kind:z.enum(['notes','video','link','pdf']).default('notes'),url:z.preprocess(value => value === '' ? undefined : value, z.string().url().optional()),fileName:z.string().max(255).optional(),fileBase64:z.string().max(4_200_000).optional() }).safeParse(req.body);
+  const p = z.object({ title:z.string().trim().min(3).max(160),description:z.string().max(1000).optional(),subject:z.string().trim().min(2).max(80),unit:z.string().max(100).optional(),kind:z.enum(['notes','video','link','pdf']).default('notes'),url:z.preprocess(value => value === '' ? undefined : value, z.string().url().optional()),fileName:z.string().max(255).optional(),fileSize:z.number().int().positive().max(300 * 1024 * 1024).optional(),storageKey:z.string().regex(/^materials\/[a-f0-9]{48}\.pdf$/).optional() }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error:p.error.issues[0].message });
-  let fileData, fileName, fileSize;
+  let fileName, fileSize, storageKey;
   if (p.data.kind === 'pdf') {
-    if (!p.data.fileBase64 || !p.data.fileName?.toLowerCase().endsWith('.pdf')) return res.status(400).json({ error: 'Choose a PDF file to upload.' });
-    fileData = Buffer.from(p.data.fileBase64, 'base64');
-    if (!fileData.length || fileData.length > 3 * 1024 * 1024) return res.status(413).json({ error: 'PDFs must be 3 MB or smaller.' });
-    if (fileData.toString('base64') !== p.data.fileBase64) return res.status(400).json({ error: 'The PDF upload data is malformed.' });
-    if (fileData.subarray(0, 5).toString() !== '%PDF-') return res.status(400).json({ error: 'The selected file is not a valid PDF.' });
+    if (!r2Ready()) return res.status(503).json({ error: 'Cloudflare R2 is not configured. Add the R2 environment variables and redeploy.' });
+    if (!p.data.fileName?.toLowerCase().endsWith('.pdf') || !p.data.storageKey || !p.data.fileSize) return res.status(400).json({ error: 'Upload the PDF to R2 before publishing it.' });
+    if (!p.data.storageKey.startsWith('materials/')) return res.status(400).json({ error: 'Invalid PDF upload key.' });
+    const uploaded = await r2Client.send(new HeadObjectCommand({ Bucket: r2Bucket, Key: p.data.storageKey }));
+    if (uploaded.ContentLength !== p.data.fileSize || uploaded.ContentType !== 'application/pdf') return res.status(400).json({ error: 'The uploaded PDF could not be verified.' });
+    const firstBytes = await r2Client.send(new GetObjectCommand({ Bucket: r2Bucket, Key: p.data.storageKey, Range: 'bytes=0-4' }));
+    const signature = await firstBytes.Body.transformToByteArray();
+    if (Buffer.from(signature).toString() !== '%PDF-') {
+      await r2Client.send(new DeleteObjectCommand({ Bucket: r2Bucket, Key: p.data.storageKey }));
+      return res.status(400).json({ error: 'The selected file is not a valid PDF.' });
+    }
     fileName = path.basename(p.data.fileName).replace(/[\r\n"\\]/g, '_');
-    fileSize = fileData.length;
+    fileSize = p.data.fileSize;
+    storageKey = p.data.storageKey;
   } else if (!p.data.url) return res.status(400).json({ error: 'Add a resource URL.' });
-  const material = await Material.create({ ...p.data, url: p.data.kind === 'pdf' ? undefined : p.data.url, fileData, fileName, fileSize, createdBy:req.user._id });
+  const material = await Material.create({ ...p.data, url: p.data.kind === 'pdf' ? undefined : p.data.url, fileName, fileSize, storageKey, createdBy:req.user._id });
   const response = material.toObject();
   delete response.fileData;
   if (fileName) response.fileUrl = `/api/materials/${material.id}/file`;

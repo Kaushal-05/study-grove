@@ -35,6 +35,7 @@ const MaterialSchema = new mongoose.Schema({
   url: String,
   fileName: String,
   fileSize: Number,
+  storageKey: String,
   fileData: { type: Buffer, select: false },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
 }, { timestamps: true });
