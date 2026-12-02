@@ -98,7 +98,7 @@ function App() {
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('mocks-arena-theme', theme); }, [theme]);
   useEffect(() => { if (window.innerWidth < 760) { setGamePosition({ x: 10, y: 78 }); setMusicPosition({ x: 10, y: 238 }); setBlackboardPosition({ x:10, y:398 }); } else setBlackboardPosition({x:Math.max(12,window.innerWidth-530),y:145}); }, []);
   useEffect(() => {
-    Promise.allSettled([api('/api/auth/me'), api('/api/health'), api('/api/questions?limit=500')]).then(([auth, health, questionData]) => {
+    Promise.allSettled([api('/api/auth/me'), api('/api/health'), api('/api/questions?limit=5000')]).then(([auth, health, questionData]) => {
       if (auth.status === 'fulfilled') {
         setUser(auth.value.user);
         if (auth.value.user) api('/api/exams/mine').then(x => setAccountReports(x.reports)).catch(() => setAccountReports(null));

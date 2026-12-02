@@ -271,7 +271,7 @@ app.get('/api/questions', ready, rateLimit('questions-read', 180, 60 * 1000), as
   if (req.query.subject) query.subject = req.query.subject;
   if (req.query.unit) query.unit = req.query.unit;
   if (req.query.chapter) query.chapter = req.query.chapter;
-  const questions = await Question.find(query).select('subject unit chapter prompt options difficulty year source sourceUrl isPyq').sort({ subject: 1, unit: 1, chapter: 1 }).limit(Math.min(Number(req.query.limit) || 200, 500)).lean();
+  const questions = await Question.find(query).select('subject unit chapter prompt options difficulty year source sourceUrl isPyq').sort({ subject: 1, unit: 1, chapter: 1 }).limit(Math.min(Number(req.query.limit) || 200, 5000)).lean();
   res.json({ questions });
 });
 app.get('/api/community', ready, async (_req, res) => {
@@ -494,7 +494,7 @@ app.post('/api/admin/materials/upload-url', ready, canManageMaterials, async (re
   res.json({ uploadUrl, storageKey: key, expiresIn: 600 });
 });
 
-app.get('/api/admin/questions', ready, isAdmin, async (_req, res) => res.json({ questions: await Question.find().sort({ updatedAt: -1 }).limit(500).lean() }));
+app.get('/api/admin/questions', ready, isAdmin, async (_req, res) => res.json({ questions: await Question.find().sort({ updatedAt: -1 }).limit(5000).lean() }));
 app.post('/api/admin/questions', ready, isAdmin, async (req, res) => {
   const schema = z.object({ subject:z.string().min(2),unit:z.string().min(2),chapter:z.string().min(2),prompt:z.string().min(10),options:z.array(z.string().min(1)).length(4),answer:z.number().int().min(0).max(3),explanation:z.string().min(5),difficulty:z.enum(['Medium','Hard','Expert']).default('Hard'),year:z.string().optional(),source:z.string().max(160).default('Mocks Arena original practice question'),sourceUrl:httpUrl.optional(),isPyq:z.boolean().default(false) });
   const p = schema.safeParse(req.body); if (!p.success) return res.status(400).json({ error:p.error.issues[0].message });
