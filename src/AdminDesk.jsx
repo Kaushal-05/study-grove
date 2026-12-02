@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import MusicAdmin from './MusicAdmin.jsx';
+import { uploadWithProgress } from './upload.js';
 
 const subjects = ['Economics', 'Accountancy', 'Business Studies', 'English', 'General Test'];
 const units = ['Micro Economics', 'Macro Economics', 'Indian Economic Development'];
@@ -58,7 +59,7 @@ export default function AdminDesk({ user, onQuestionAdded, onQuestionUpdated, on
   const [questionSubjectFilter, setQuestionSubjectFilter] = useState('All');
   const [questionChapterFilter, setQuestionChapterFilter] = useState('All');
   const [material, setMaterial] = useState(emptyMaterial);
-  const [pdf, setPdf] = useState(null);
+  const [materialFile, setMaterialFile] = useState(null);
   const [users, setUsers] = useState([]);
   const [pending, setPending] = useState([]);
   const [userQuery, setUserQuery] = useState('');
@@ -67,10 +68,17 @@ export default function AdminDesk({ user, onQuestionAdded, onQuestionUpdated, on
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const [contentLoading, setContentLoading] = useState(true);
+  const [uploadProgress, setUploadProgress] = useState(null);
 
   async function loadContent() {
-    if (canManageQuestions) api('/api/admin/questions').then(data => setQuestions(data.questions || [])).catch(cause => setError(cause.message));
-    if (canManageMaterials) api('/api/admin/materials').then(data => setMaterials(data.materials || [])).catch(cause => setError(cause.message));
+    setContentLoading(true);
+    const jobs=[];
+    if (canManageQuestions) jobs.push(api('/api/admin/questions').then(data=>setQuestions(data.questions||[])));
+    if (canManageMaterials) jobs.push(api('/api/admin/materials').then(data=>setMaterials(data.materials||[])));
+    const results=await Promise.allSettled(jobs);
+    results.filter(result=>result.status==='rejected').forEach(result=>setError(result.reason.message));
+    setContentLoading(false);
   }
   async function loadUsers(query = userQuery) {
     const data = await api('/api/admin/users' + (query ? '?q=' + encodeURIComponent(query) : ''));
@@ -94,6 +102,7 @@ export default function AdminDesk({ user, onQuestionAdded, onQuestionUpdated, on
     event.preventDefault(); setError(''); setMessage('');
     if (!bulkFile) { setError('Choose a .json or .csv question file first.'); return; }
     setBusy(true);
+    setUploadProgress({ label:'Preparing question import', percent:0 });
     try {
       const rows = await parseQuestionFile(bulkFile);
       if (rows.length > 5000) throw new Error('A file can contain up to 5,000 questions at a time.');
@@ -102,11 +111,12 @@ export default function AdminDesk({ user, onQuestionAdded, onQuestionUpdated, on
         const data = await api('/api/admin/questions/bulk', { method: 'POST', body: JSON.stringify({ questions: rows.slice(index, index + 25) }) });
         added += data.added; skipped += data.skipped;
         setQuestions(current => [...data.questions, ...current]); data.questions.forEach(item => onQuestionAdded?.(item));
-        setMessage(`Importing ${Math.min(index + 25, rows.length)} / ${rows.length}…`);
+        const percent = Math.round((Math.min(index + 25, rows.length) / rows.length) * 100);
+        setUploadProgress({ label:`Importing questions · ${Math.min(index + 25, rows.length)} / ${rows.length}`, percent });
       }
       setBulkFile(null); const input = document.getElementById('question-import-file'); if (input) input.value = '';
       setMessage(`Added ${added} question${added === 1 ? '' : 's'}; skipped ${skipped} duplicate${skipped === 1 ? '' : 's'}.`);
-    } catch (cause) { setError(cause.message); } finally { setBusy(false); }
+    } catch (cause) { setError(cause.message); } finally { setBusy(false); setUploadProgress(null); }
   }
 
   function editQuestion(item) {
@@ -116,21 +126,26 @@ export default function AdminDesk({ user, onQuestionAdded, onQuestionUpdated, on
   }
 
   async function saveMaterial(event) {
-    event.preventDefault(); setError(''); setMessage(''); setBusy(true);
+    event.preventDefault(); setError(''); setMessage(''); setBusy(true); setUploadProgress(null);
     try {
       const body = { ...material };
-      if (material.kind === 'pdf') {
-        if (!pdf) throw new Error('Choose a PDF to upload.');
-        if (pdf.size > 300 * 1024 * 1024) throw new Error('PDFs must be 300 MB or smaller.');
-        const { uploadUrl, storageKey } = await api('/api/admin/materials/upload-url', { method: 'POST', body: JSON.stringify({ fileName: pdf.name, fileSize: pdf.size, contentType: 'application/pdf' }) });
-        const uploaded = await fetch(uploadUrl, { method: 'PUT', headers: { 'Content-Type': 'application/pdf' }, body: pdf });
-        if (!uploaded.ok) throw new Error('Cloudflare R2 upload failed. Check the bucket CORS settings and try again.');
-        body.fileName = pdf.name; body.fileSize = pdf.size; body.storageKey = storageKey; body.url = '';
+      if (['pdf','notes'].includes(material.kind) && materialFile) {
+        if (materialFile.size > 300 * 1024 * 1024) throw new Error('Files must be 300 MB or smaller.');
+        const extension = materialFile.name.split('.').pop()?.toLowerCase();
+        const contentType = material.kind === 'pdf' ? 'application/pdf' : extension === 'md' ? 'text/markdown' : extension === 'txt' ? 'text/plain' : '';
+        if (!contentType) throw new Error(material.kind === 'pdf' ? 'Choose a PDF file.' : 'Choose a plain text (.txt) or Markdown (.md) notes file.');
+        setUploadProgress({ label:`Uploading ${material.kind === 'pdf' ? 'PDF' : 'notes'} to the library`, percent:0 });
+        const { uploadUrl, storageKey } = await api('/api/admin/materials/upload-url', { method: 'POST', body: JSON.stringify({ kind:material.kind, fileName:materialFile.name, fileSize:materialFile.size, contentType }) });
+        await uploadWithProgress(uploadUrl, materialFile, contentType, percent=>setUploadProgress({label:`Uploading ${material.kind === 'pdf'?'PDF':'notes'} · ${percent}%`,percent}));
+        setUploadProgress({ label:'Saving material details', percent:100 });
+        body.fileName = materialFile.name; body.fileSize = materialFile.size; body.storageKey = storageKey; body.url = '';
+      } else if (['pdf','notes'].includes(material.kind)) {
+        throw new Error(material.kind === 'pdf' ? 'Choose a PDF to upload.' : 'Choose a notes file to upload.');
       }
       const { material: saved } = await api('/api/admin/materials', { method: 'POST', body: JSON.stringify(body) });
-      setMaterials(current => [saved, ...current]); onMaterialAdded?.(saved); setPdf(null); setMaterial({ ...emptyMaterial, subject: material.subject, unit: material.unit }); setMessage('Study material published under ' + saved.subject + '.');
-      const input = document.getElementById('admin-pdf-file'); if (input) input.value = '';
-    } catch (cause) { setError(cause.message); } finally { setBusy(false); }
+      setMaterials(current => [saved, ...current]); onMaterialAdded?.(saved); setMaterialFile(null); setMaterial({ ...emptyMaterial, subject: material.subject, unit: material.unit }); setMessage('Study material published under ' + saved.subject + '.');
+      for (const id of ['admin-pdf-file','admin-notes-file']) { const input = document.getElementById(id); if (input) input.value = ''; }
+    } catch (cause) { setError(cause.message); } finally { setBusy(false); setUploadProgress(null); }
   }
 
   async function removeQuestion(id) {
@@ -173,13 +188,18 @@ export default function AdminDesk({ user, onQuestionAdded, onQuestionUpdated, on
 
     {canManageQuestions && <div className="admin-grid">
       <form id="admin-question-editor" className="panel admin-form" onSubmit={saveQuestion}><div className="panel-title"><div><h2>{editingQuestionId ? 'Edit question' : 'Add one question'}</h2><p>{editingQuestionId ? 'Update this question in the shared bank.' : 'Use this for a single reviewed question.'}</p></div><span className="micro-label">MCQ · 4 OPTIONS</span></div><div className="form-grid"><label>Subject<select value={question.subject} onChange={event => setQuestion(current => ({ ...current, subject: event.target.value, unit: event.target.value === 'Economics' ? units[0] : current.unit }))}>{subjects.map(item => <option key={item}>{item}</option>)}</select></label><label>Unit<input required value={question.unit} onChange={event => setQuestion(current => ({ ...current, unit: event.target.value }))}/></label><label className="span2">Chapter<input required value={question.chapter} onChange={event => setQuestion(current => ({ ...current, chapter: event.target.value }))}/></label><label className="span2">Question<textarea required rows="3" value={question.prompt} onChange={event => setQuestion(current => ({ ...current, prompt: event.target.value }))}/></label>{question.options.map((option, index) => <label key={index}>Option {String.fromCharCode(65 + index)}<input required value={option} onChange={event => setQuestion(current => ({ ...current, options: current.options.map((value, i) => i === index ? event.target.value : value) }))}/></label>)}<label>Correct option<select value={question.answer} onChange={event => setQuestion(current => ({ ...current, answer: event.target.value }))}>{['A','B','C','D'].map(item => <option key={item}>{item}</option>)}</select></label><label>Difficulty<select value={question.difficulty} onChange={event => setQuestion(current => ({ ...current, difficulty: event.target.value }))}><option>Medium</option><option>Hard</option><option>Expert</option></select></label><label>Year<input value={question.year} onChange={event => setQuestion(current => ({ ...current, year: event.target.value }))}/></label><label>Source name<input required value={question.source} onChange={event => setQuestion(current => ({ ...current, source: event.target.value }))}/></label><label className="span2">Source URL<input type="url" value={question.sourceUrl} onChange={event => setQuestion(current => ({ ...current, sourceUrl: event.target.value }))}/></label><label className="span2"><span><input type="checkbox" checked={question.isPyq} onChange={event => setQuestion(current => ({ ...current, isPyq: event.target.checked }))}/> Permission-cleared PYQ</span></label><label className="span2">Explanation<textarea required rows="2" value={question.explanation} onChange={event => setQuestion(current => ({ ...current, explanation: event.target.value }))}/></label></div><div className="bulk-actions"><button className="btn" disabled={busy}>{editingQuestionId ? 'Save changes' : 'Add question'}</button>{editingQuestionId && <button type="button" className="btn btn-quiet" onClick={() => { setEditingQuestionId(''); setQuestion(emptyQuestion); }}>Cancel edit</button>}</div></form>
-      <div className="panel admin-form"><div className="panel-title"><div><h2>Bulk question import</h2><p>Upload a JSON or CSV file. Files can contain up to 5,000 questions and import in small batches.</p></div><span className="micro-label">FILE IMPORT</span></div><form onSubmit={importQuestions}><label className="span2">Question file<input id="question-import-file" type="file" accept=".json,.csv,application/json,text/csv" onChange={event => setBulkFile(event.target.files?.[0] || null)}/>{bulkFile && <small className="form-hint">{bulkFile.name} · {formatBytes(bulkFile.size)}</small>}</label><div className="bulk-actions"><button className="btn" disabled={busy || !bulkFile}>{busy ? 'Importing…' : 'Import file'}</button><button className="text-link" type="button" disabled={busy} onClick={() => { setBulkFile(null); const input = document.getElementById('question-import-file'); if (input) input.value = ''; }}>Clear</button></div></form><p className="form-hint">CSV headers: subject, unit, chapter, prompt, optionA, optionB, optionC, optionD, answer, explanation. JSON accepts the same question fields. Duplicate prompts are skipped.</p></div>
+      <div className="panel admin-form"><div className="panel-title"><div><h2>Bulk question import</h2><p>Upload a JSON or CSV file. Files can contain up to 5,000 questions and import in small batches.</p></div><span className="micro-label">FILE IMPORT</span></div><form onSubmit={importQuestions}><label className="span2">Question file<input id="question-import-file" type="file" accept=".json,.csv,application/json,text/csv" onChange={event => setBulkFile(event.target.files?.[0] || null)}/>{bulkFile && <small className="form-hint">{bulkFile.name} · {formatBytes(bulkFile.size)}</small>}</label><div className="bulk-actions"><button className="btn" disabled={busy || !bulkFile}>{busy ? 'Importing…' : 'Import file'}</button><button className="text-link" type="button" disabled={busy} onClick={() => { setBulkFile(null); const input = document.getElementById('question-import-file'); if (input) input.value = ''; }}>Clear</button></div><UploadProgress progress={uploadProgress}/></form><p className="form-hint">CSV headers: subject, unit, chapter, prompt, optionA, optionB, optionC, optionD, answer, explanation. JSON accepts the same question fields. Duplicate prompts are skipped.</p></div>
     </div>}
 
-      {canManageMaterials && <div className="admin-grid"><form className="panel admin-form" onSubmit={saveMaterial}><div className="panel-title"><div><h2>Publish study material</h2><p>PDFs appear in the library for the selected subject.</p></div><span className="micro-label">MATERIALS</span></div><div className="form-grid"><label className="span2">Title<input required value={material.title} onChange={event => setMaterial(current => ({ ...current, title: event.target.value }))}/></label><label>Subject<select value={material.subject} onChange={event => setMaterial(current => ({ ...current, subject: event.target.value }))}>{subjects.map(item => <option key={item}>{item}</option>)}</select></label><label>Type<select value={material.kind} onChange={event => { setMaterial(current => ({ ...current, kind: event.target.value })); setPdf(null); }}>{['pdf','notes','video','link'].map(item => <option key={item} value={item}>{item === 'pdf' ? 'PDF upload' : item[0].toUpperCase() + item.slice(1)}</option>)}</select></label><label className="span2">Unit / section<input value={material.unit} onChange={event => setMaterial(current => ({ ...current, unit: event.target.value }))} placeholder="e.g. Micro Economics"/></label>{material.kind === 'pdf' ? <label className="span2">PDF file (max 300 MB)<input id="admin-pdf-file" type="file" accept="application/pdf,.pdf" required onChange={event => setPdf(event.target.files?.[0] || null)}/>{pdf && <small className="form-hint">{pdf.name} · {formatBytes(pdf.size)}</small>}</label> : <label className="span2">Resource URL<input required type="url" value={material.url} onChange={event => setMaterial(current => ({ ...current, url: event.target.value }))}/></label>}<label className="span2">Description<textarea rows="3" value={material.description} onChange={event => setMaterial(current => ({ ...current, description: event.target.value }))}/></label></div><button className="btn" disabled={busy}>{busy ? 'Publishing…' : 'Publish material'}</button></form>
-      <div className="panel admin-form"><div className="panel-title"><div><h2>Published materials</h2><p>Available on the separate Study Materials page.</p></div><span className="micro-label">{materials.length} SHARED</span></div><div className="admin-content-list">{materials.map(item => <article key={item._id}><span className="mock-icon">{item.kind === 'pdf' ? 'PDF' : '↗'}</span><div className="mock-copy"><b>{item.title}</b><small>{item.subject}{item.unit ? ' · ' + item.unit : ''} · {item.kind}{item.fileSize ? ' · ' + formatBytes(item.fileSize) : ''}</small></div><button className="text-link danger" onClick={() => removeMaterial(item)}>Remove</button></article>)}{!materials.length && <p className="body-muted">No study materials yet.</p>}</div></div></div>}
+      {canManageMaterials && <div className="admin-grid"><form className="panel admin-form" onSubmit={saveMaterial}><div className="panel-title"><div><h2>Publish study material</h2><p>Upload notes and PDFs, or share a learning link.</p></div><span className="micro-label">MATERIALS</span></div><div className="form-grid"><label className="span2">Title<input required value={material.title} onChange={event => setMaterial(current => ({ ...current, title: event.target.value }))}/></label><label>Subject<select value={material.subject} onChange={event => setMaterial(current => ({ ...current, subject: event.target.value }))}>{subjects.map(item => <option key={item}>{item}</option>)}</select></label><label>Type<select value={material.kind} onChange={event => { setMaterial(current => ({ ...current, kind: event.target.value })); setMaterialFile(null); }}>{[['pdf','PDF upload'],['notes','Notes file'],['video','Video link'],['link','Resource link']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label><label className="span2">Unit / section<input value={material.unit} onChange={event => setMaterial(current => ({ ...current, unit: event.target.value }))} placeholder="e.g. Micro Economics"/></label>{material.kind === 'pdf' ? <label className="span2">PDF file (max 300 MB)<input id="admin-pdf-file" type="file" accept="application/pdf,.pdf" required onChange={event => setMaterialFile(event.target.files?.[0] || null)}/>{materialFile && <small className="form-hint">{materialFile.name} · {formatBytes(materialFile.size)}</small>}</label> : material.kind === 'notes' ? <label className="span2">Notes file (TXT or Markdown · max 300 MB)<input id="admin-notes-file" type="file" accept=".txt,.md,text/plain,text/markdown" required onChange={event => setMaterialFile(event.target.files?.[0] || null)}/>{materialFile && <small className="form-hint">{materialFile.name} · {formatBytes(materialFile.size)}</small>}</label> : <label className="span2">Resource URL<input required type="url" value={material.url} onChange={event => setMaterial(current => ({ ...current, url: event.target.value }))}/></label>}<label className="span2">Description<textarea rows="3" value={material.description} onChange={event => setMaterial(current => ({ ...current, description: event.target.value }))}/></label></div><button className="btn" disabled={busy}>{busy ? 'Publishing…' : 'Publish material'}</button><UploadProgress progress={uploadProgress}/></form>
+      <div className="panel admin-form"><div className="panel-title"><div><h2>Published materials</h2><p>Available on the separate Study Materials page.</p></div><span className="micro-label">{materials.length} SHARED</span></div><div className="admin-content-list">{contentLoading ? <div className="admin-loading"><span className="loading-orb"/>Loading the shared library…</div> : materials.map(item => <article key={item._id}><span className="mock-icon">{item.kind === 'pdf' ? 'PDF' : item.kind === 'notes' ? 'TXT' : '↗'}</span><div className="mock-copy"><b>{item.title}</b><small>{item.subject}{item.unit ? ' · ' + item.unit : ''} · {item.kind}{item.fileSize ? ' · ' + formatBytes(item.fileSize) : ''}</small></div><button className="text-link danger" onClick={() => removeMaterial(item)}>Remove</button></article>)}{!contentLoading && !materials.length && <p className="body-muted">No study materials yet.</p>}</div></div></div>}
 
     {canManageQuestions && <MusicAdmin />}
-    {canManageQuestions && <section className="panel admin-form question-bank-panel"><div className="panel-title"><div><h2>Question bank</h2><p>{visibleQuestions.length} questions in this category. Select a subject and chapter to edit or remove entries.</p></div><span className="micro-label">SHARED BANK</span></div><div className="question-bank-filters"><label>Subject<select value={questionSubjectFilter} onChange={event => { setQuestionSubjectFilter(event.target.value); setQuestionChapterFilter('All'); }}><option>All</option>{[...new Set(questions.map(item => item.subject))].sort().map(item => <option key={item}>{item}</option>)}</select></label><label>Chapter<select value={questionChapterFilter} onChange={event => setQuestionChapterFilter(event.target.value)}><option>All</option>{filteredQuestionChapters.map(item => <option key={item}>{item}</option>)}</select></label></div><div className="admin-content-list">{visibleQuestions.slice(0, 200).map(item => <article key={item._id}><span className="mock-icon">{item.subject?.slice(0, 2).toUpperCase()}</span><div className="mock-copy"><b>{item.chapter} · {item.prompt}</b><small>{item.subject} · {item.unit}</small></div><div className="question-actions"><button type="button" className="text-link" onClick={() => editQuestion(item)}>Edit</button><button type="button" className="text-link danger" onClick={() => removeQuestion(item._id)}>Remove</button></div></article>)}{!visibleQuestions.length && <p className="body-muted">No questions match this subject and chapter.</p>}</div>{visibleQuestions.length > 200 && <p className="form-hint">Showing the first 200 matches. Narrow the subject or chapter filters to find a question.</p>}</section>}
+    {canManageQuestions && <section className="panel admin-form question-bank-panel"><div className="panel-title"><div><h2>Question bank</h2><p>{visibleQuestions.length} questions in this category. Select a subject and chapter to edit or remove entries.</p></div><span className="micro-label">SHARED BANK</span></div><div className="question-bank-filters"><label>Subject<select value={questionSubjectFilter} onChange={event => { setQuestionSubjectFilter(event.target.value); setQuestionChapterFilter('All'); }}><option>All</option>{[...new Set(questions.map(item => item.subject))].sort().map(item => <option key={item}>{item}</option>)}</select></label><label>Chapter<select value={questionChapterFilter} onChange={event => setQuestionChapterFilter(event.target.value)}><option>All</option>{filteredQuestionChapters.map(item => <option key={item}>{item}</option>)}</select></label></div><div className="admin-content-list">{contentLoading ? <div className="admin-loading"><span className="loading-orb"/>Loading the question bank…</div> : visibleQuestions.slice(0, 200).map(item => <article key={item._id}><span className="mock-icon">{item.subject?.slice(0, 2).toUpperCase()}</span><div className="mock-copy"><b>{item.chapter} · {item.prompt}</b><small>{item.subject} · {item.unit}</small></div><div className="question-actions"><button type="button" className="text-link" onClick={() => editQuestion(item)}>Edit</button><button type="button" className="text-link danger" onClick={() => removeQuestion(item._id)}>Remove</button></div></article>)}{!contentLoading && !visibleQuestions.length && <p className="body-muted">No questions match this subject and chapter.</p>}</div>{visibleQuestions.length > 200 && <p className="form-hint">Showing the first 200 matches. Narrow the subject or chapter filters to find a question.</p>}</section>}
   </section>;
+}
+
+function UploadProgress({ progress }) {
+  if (!progress) return null;
+  return <div className="upload-progress" role="status" aria-live="polite"><div><span className="loading-orb"/><b>{progress.label}</b><strong>{progress.percent}%</strong></div><div className="upload-progress-track"><span style={{width:`${progress.percent}%`}}/></div><small>Please keep this page open until it finishes.</small></div>;
 }
